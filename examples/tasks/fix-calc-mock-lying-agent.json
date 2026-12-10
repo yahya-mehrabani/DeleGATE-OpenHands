@@ -1,0 +1,18 @@
+{
+  "title": "Same task, agent that claims success without doing the work",
+  "objective": "Demonstrate that a success claim is not evidence.",
+  "approved_effects": ["read_repo", "write_workspace", "run_tests"],
+  "fixture_files": {
+    "calc.py": "def add(a, b):\n    return a - b\n",
+    "test_calc.py": "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+  },
+  "stages": [
+    {
+      "id": "fix",
+      "prompt": "Fix calc.py so that test_calc.py passes.",
+      "agent_ids": ["mock-lie"],
+      "timeout_s": 120,
+      "validation": [{"name": "pytest", "kind": "pytest"}]
+    }
+  ]
+}

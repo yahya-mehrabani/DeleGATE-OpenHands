@@ -1,0 +1,81 @@
+# AGENTS.md — working notes for agents in this repository
+
+## What this project is
+
+DeleGATE delegates bounded software-engineering work to coding agents (one or more, same or
+different families), enforces an isolation boundary around each worker, and decides success from
+objective checks. Read `docs/charter.md` and `docs/architecture/overview.md` before changing
+anything: the charter constraints (C1–C13) are load-bearing, especially:
+
+- C3 workspace isolation ≠ sandboxing; C4 enforced+verified boundary for unattended runs.
+- C5 no silent fallback when isolation is unavailable or a canary fails.
+- C6 deterministic policy outranks every LLM/selector/worker claim.
+- C7/C8 missing evidence is `unknown`, and only `verified` evidence satisfies a gate.
+- C10 worker output is untrusted; exit 0 never means success.
+- C12 no secret values, fragments or derivatives in logs, evidence, fingerprints or tombstones.
+- C13 the agent must not stage/commit/push/publish/deploy without explicit authorization.
+
+## Build, test, run
+
+```bash
+python3 -m pip install -e .          # editable install, console script `delegate`
+python3 -m pytest                    # 130+ tests, ~110 s, no network, no model calls
+delegate doctor                      # isolation canaries + agent inventory
+```
+
+The test suite must stay offline and deterministic. Live-agent checks are manual (see
+`examples/tasks/fix-calc-opencode.json`) because they cost tokens and need an authenticated CLI.
+
+## Architecture rules
+
+1. **Policy stays pure.** `delegate/policy.py` performs no I/O. If a rule needs new state, pass it
+   in `PolicyRequest` — never import the store, an adapter or an LLM there.
+2. **Enforcement lives in one place.** `isolation/enter.py` is the only code that applies the
+   Landlock ruleset. It must fail closed (exit 127 + `DELEGATE_ISOLATION_FAILED`).
+3. **No shell.** Process invocation uses argument arrays (`SpawnSpec.argv`). Environment is an
+   explicit dict; never pass `os.environ` wholesale.
+4. **Adapters do not decide.** An adapter builds argv/env, parses output, reports what it observed.
+   It may not claim success or bypass policy.
+5. **Success is adjudicated.** `outcomes.adjudicate` combines process state, adapter completion and
+   mandatory checks. Do not add shortcuts that accept an agent's word.
+6. **Evidence is immutable and fingerprinted.** New evidence is a new row; never rewrite history.
+   A new dimension must be added to `evidence.DIMENSIONS` and, if relevant, to
+   `CHECK_DEPENDENCIES`.
+7. **Unknown keys are errors.** Config and task parsers reject unknown keys on purpose.
+
+## Concurrency and process hygiene
+
+- Worker fan-out is bounded by `policy.max_concurrency`; do not introduce unbounded threads.
+- Anything keyed by agent or workspace must be safe for two workers of the same agent running at
+  the same time (this bit us once: shared canary scratch files → `isolation.failed`).
+- Always kill the process **group** and re-check for orphans after the leader exits.
+- `RLIMIT_NPROC` is per-uid; leave `Rlimits.processes` at 0 unless you understand the blast radius.
+
+## Testing conventions
+
+- Real code paths only: no mocks of `policy`, `evidence`, `process` or `isolation`. Seeding
+  *data* (e.g. `conftest.seed_evidence`) is fine; stubbing *logic* is not.
+- Every security claim in `docs/architecture/security-and-threat-model.md` must map to a named test.
+- Adversarial cases belong in the suite: lying worker, hostile worker, malformed stream, orphan
+  process, hung process, stale evidence, secret in output, binary patch, path traversal.
+- Landlock-dependent tests are skipped automatically when the backend is missing.
+
+## Common tasks
+
+| Task | Where |
+|------|-------|
+| Add an agent adapter | `agents/<name>.py` + register in `agents/registry.py` + diagnostics probe + tests; then `delegate onboard <id>` |
+| Add a validation kind | `validation.py` + `tasks.VALIDATION_KINDS` + test |
+| Add a policy rule | `policy.py` + stable rule id + test + update `docs/contracts/README.md` §5 |
+| Change the isolation profile | `isolation/base.py` + canary expectations + `docs/architecture/security-and-threat-model.md` |
+| Change persistence | `store.py` (+ additive migration), then `delegate recover` must still work |
+
+## Things that will get a change rejected
+
+- A "temporary" bypass flag, an env var that skips isolation, or a try/except that turns a failed
+  canary into a pass.
+- Treating `exit_code == 0` or a parsed "done" as success.
+- Logging a secret, a secret fragment, or an env dump.
+- Adding a dependency without a licence/security review recorded in `docs/decision-register.md`.
+- Copying code from another project without attribution and licence compatibility.
+- Editing `docs/charter.md` to make a test pass.

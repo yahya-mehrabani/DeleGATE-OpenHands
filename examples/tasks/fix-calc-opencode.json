@@ -1,0 +1,16 @@
+{
+  "title": "Fix calc.add with opencode (real agent)",
+  "objective": "Make add(a, b) return a + b; do not modify the test.",
+  "repo": "/tmp/demo-repo",
+  "approved_effects": ["read_repo", "write_workspace", "run_tests", "network_egress"],
+  "approve_shared_network": true,
+  "stages": [
+    {
+      "id": "fix",
+      "prompt": "calc.py contains a bug: add(a, b) returns a - b. Fix calc.py so that `python -m pytest -q` passes. Do not modify test_calc.py. Reply with a one-line summary when done.",
+      "agent_ids": ["opencode-free"],
+      "timeout_s": 420,
+      "validation": [{"name": "pytest", "kind": "pytest"}]
+    }
+  ]
+}

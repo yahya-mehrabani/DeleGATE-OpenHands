@@ -49,7 +49,7 @@ Docker), which forced the Landlock + exec-launcher design.
 | Onboarding | `onboarding.py` | done |
 | Release | `release.py` | done |
 | CLI | `cli.py` | done |
-| Tests | `tests/` (131 tests) | done |
+| Tests | `tests/` (194 tests) | done |
 | Docs | `docs/`, `README.md`, `AGENTS.md` | done |
 
 ## 3. Dependencies between phases
@@ -66,7 +66,7 @@ delegate doctor
 delegate config init --path delegate.json --home ~/.delegate
 delegate --config delegate.json diag opencode-free
 delegate --config examples/delegate.opencode.json task run examples/tasks/fix-calc-opencode.json
-python3 -m pytest            # 131 tests
+python3 -m pytest            # 194 tests
 delegate --config examples/delegate.opencode.json release-check --repo-root .
 ```
 

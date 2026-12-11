@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -215,6 +216,26 @@ class AgentConfig:
         )
 
 
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _parse_secrets_env(d: dict[str, Any]) -> tuple[str, ...]:
+    """Validate the list of env-var *names* to register with the redactor.
+
+    Only names are accepted. A value that looks like a literal secret is rejected rather
+    than silently treated as a name, because a config file is a bad place for a secret.
+    """
+    names = _expect(d, "secrets_env", list, [])
+    out: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or not _ENV_NAME.match(name):
+            raise ConfigError(f"secrets_env: {name!r} is not an environment variable name")
+        if name in out:
+            raise ConfigError(f"secrets_env: duplicate entry {name!r}")
+        out.append(name)
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class Config:
     version: int = 1
@@ -224,11 +245,18 @@ class Config:
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     isolation: IsolationConfig = field(default_factory=IsolationConfig)
     agents: tuple[AgentConfig, ...] = ()
+    #: Environment variable *names* whose values are registered with the redactor at
+    #: startup. Names only: DeleGATE never stores, prints or fingerprints the values.
+    secrets_env: tuple[str, ...] = ()
 
     # ---- loading -------------------------------------------------------
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Config":
-        _reject_unknown(d, {"version", "home", "store", "log_level", "policy", "isolation", "agents"}, "root")
+        _reject_unknown(
+            d,
+            {"version", "home", "store", "log_level", "policy", "isolation", "agents", "secrets_env"},
+            "root",
+        )
         version = _expect(d, "version", int, 1)
         if version != 1:
             raise ConfigError(f"unsupported config version {version}")
@@ -244,6 +272,7 @@ class Config:
             policy=PolicyConfig.from_dict(_expect(d, "policy", dict, {})),
             isolation=IsolationConfig.from_dict(_expect(d, "isolation", dict, {})),
             agents=agents,
+            secrets_env=_parse_secrets_env(d),
         )
 
     @classmethod
@@ -367,6 +396,7 @@ class Config:
                 "memory_mb": self.isolation.memory_mb,
                 "network_allowed_ports": list(self.isolation.network_allowed_ports),
             },
+            "secrets_env": list(self.secrets_env),
             "agents": [
                 {
                     "id": a.id,

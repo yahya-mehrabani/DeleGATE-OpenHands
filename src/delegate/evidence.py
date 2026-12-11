@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .ids import new_id
+from .redact import Redactor
 from .store import Store
 
 #: Dimensions that define "the same configuration" for evidence purposes.
@@ -139,8 +140,11 @@ class EvidenceStatus:
 
 
 class EvidenceRegistry:
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, redactor: Redactor | None = None) -> None:
         self.store = store
+        # Diagnostic payloads carry agent output, so they are redacted like every other
+        # sink. The store's redactor is the orchestrator's when the orchestrator built it.
+        self.redactor = redactor or getattr(store, "redactor", None) or Redactor()
 
     # -- writing ---------------------------------------------------------
     def record(
@@ -166,7 +170,9 @@ class EvidenceRegistry:
             kind=scope,
             check=check,
             level=level,
-            payload={**payload, "procedure": procedure, "limitations": limitations},
+            payload=self.redactor.redact(
+                {**payload, "procedure": procedure, "limitations": limitations}
+            ),
             dimensions={k: str(dimensions.get(k, "")) for k in depends_on},
             depends_on=depends_on,
             created_at=time.time(),

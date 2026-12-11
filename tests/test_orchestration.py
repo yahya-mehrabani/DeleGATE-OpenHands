@@ -124,9 +124,13 @@ def test_malformed_output_is_counted_not_fatal(seeded: Orchestrator):
     assert result.workers[0].parsed.parse_errors >= 2
 
 
-def test_secret_is_redacted_from_artifacts(tmp_path: Path, home: Path):
+def test_secret_is_redacted_from_artifacts(tmp_path: Path, home: Path, monkeypatch):
     secret = "sk-live-SUPERSECRET-0123456789"
-    cfg = make_config(home, [mock_agent("mock-secret", "secret")])
+    # The worker really receives and echoes the secret, so redaction has to do the work.
+    monkeypatch.setenv("MOCK_SECRET", secret)
+    cfg = make_config(
+        home, [mock_agent("mock-secret", "secret", env_allow=("PATH", "MOCK_SECRET"))]
+    )
     orch = Orchestrator(cfg, Store(home / "s.db"), EventLog(home / "s.jsonl"), secrets=(secret,))
     from delegate.diagnostics import run_diagnostics
 
@@ -141,6 +145,8 @@ def test_secret_is_redacted_from_artifacts(tmp_path: Path, home: Path):
         text = (artifact / name).read_text()
         assert secret not in text
         assert "SUPERSECRET" not in text
+    assert "[REDACTED]" in (artifact / "stdout.log").read_text()
+    assert "[REDACTED]" in (artifact / "stderr.log").read_text()
 
 
 def test_hostile_worker_cannot_escape(seeded: Orchestrator):
@@ -232,3 +238,53 @@ def test_crash_after_correct_work_succeeds_with_warning(seeded: Orchestrator):
     assert worker.process is not None and worker.process.signal
     assert any("signal" in w for w in worker.warnings)
     assert "process_completed" not in worker.completion
+
+
+def _events(orch: Orchestrator, task_id: str) -> list[dict]:
+    return [r for r in orch.log.records if r.get("corr", {}).get("task_id") == task_id]
+
+
+def test_every_worker_emits_one_terminal_event(seeded: Orchestrator):
+    """An operator watching the event stream needs one marker per worker, whatever happened."""
+    result = run(seeded, fix_task(["mock-ok", "mock-lie"]))
+    events = _events(seeded, result.task_id)
+    finished = [e for e in events if e["event"] == "worker.finished"]
+    assert len(finished) == 2
+    assert {e["outcome"] for e in finished} == {"succeeded", "failed"}
+
+
+def test_denied_worker_also_reports_a_terminal_outcome(orch: Orchestrator):
+    """No diagnostics means no evidence, so dispatch is refused before any spawn."""
+    result = run(orch, fix_task(["mock-ok"]))
+    events = _events(orch, result.task_id)
+    assert any(e["event"] == "worker.denied" for e in events)
+    finished = [e for e in events if e["event"] == "worker.finished"]
+    assert len(finished) == 1 and finished[0]["outcome"] == "blocked"
+
+
+def test_worker_error_is_a_failed_outcome_not_a_crash(home: Path):
+    """A missing agent binary must not abort the stage with a traceback."""
+    from conftest import seed_evidence
+
+    ghost = AgentConfig(
+        id="ghost",
+        adapter="opencode",
+        executable="delegate-no-such-binary-xyz",
+        model="opencode/free",
+        network="model_egress",
+    )
+    cfg = make_config(home, [mock_agent("mock-ok"), ghost], allow_shared_network=True)
+    orch = Orchestrator(cfg, Store(home / "g.db"), EventLog(home / "g.jsonl"))
+    seed_evidence(orch, ["ghost"])
+    payload = fix_task(["ghost"])
+    payload["stages"][0]["validation"] = []
+    payload["approve_shared_network"] = True
+    payload["approved_effects"] = ["read_repo", "write_workspace", "run_tests", "network_egress"]
+    result = run(orch, payload)
+    worker = result.workers[0]
+    assert worker.outcome == Outcome.FAILED
+    assert any("worker error" in r for r in worker.reasons)
+    assert result.stage_status["fix"] == "failed"
+    attempt = orch.store.get_attempt(worker.attempt_id)
+    assert attempt is not None and attempt["outcome"] == "failed"
+    assert [e for e in _events(orch, result.task_id) if e["event"] == "worker.finished"]

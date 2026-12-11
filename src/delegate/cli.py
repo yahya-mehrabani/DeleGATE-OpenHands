@@ -27,6 +27,7 @@ from .evidence import compute_fingerprint
 from .ids import new_id
 from .isolation.base import backend_available, landlock_abi, ProbeListener, profile_for, verify_profile
 from .orchestration import Orchestrator
+from .redact import Redactor
 from .store import Store
 from .strictjson import StrictJSONError, loads_strict_file
 from .tasks import TaskSpec
@@ -45,9 +46,27 @@ def _open(args) -> tuple[Config, Store]:
     return cfg, Store(cfg.store_path)
 
 
+def _registered_secrets(cfg: Config) -> tuple[str, ...]:
+    """Read the values of the configured secret env vars, once, for the redactor only.
+
+    The values never leave the process: they are handed to the redactor and nowhere else.
+    A name that is set but empty is skipped, so an unset secret is not "registered" as "".
+    """
+    return tuple(
+        value for name in cfg.secrets_env if (value := os.environ.get(name, ""))
+    )
+
+
 def _orchestrator(cfg: Config, store: Store, *, auto_diagnose: bool, keep: bool) -> Orchestrator:
     log = EventLog(cfg.logs_path / f"run-{new_id('log')}.jsonl")
-    return Orchestrator(cfg, store, log, auto_diagnose=auto_diagnose, keep_workspaces=keep)
+    return Orchestrator(
+        cfg,
+        store,
+        log,
+        secrets=_registered_secrets(cfg),
+        auto_diagnose=auto_diagnose,
+        keep_workspaces=keep,
+    )
 
 
 # --------------------------------------------------------------------- doctor
@@ -193,7 +212,7 @@ def cmd_diag(args) -> int:
     orch = _orchestrator(cfg, store, auto_diagnose=False, keep=False)
     agent = cfg.agent(args.agent_id)
     report = run_diagnostics(orch, agent, suite=args.suite, timeout_s=args.timeout)
-    _print(report.to_dict())
+    _print(orch.redactor.redact(report.to_dict()))
     store.close()
     return 0 if report.ok else 1
 
@@ -239,7 +258,7 @@ def cmd_task_run(args) -> int:
     finally:
         signal.signal(signal.SIGINT, previous)
 
-    summary = run.to_dict()
+    summary = orch.redactor.redact(run.to_dict())
     _print(summary)
     store.audit("delegate", "task.run", spec.id, {"succeeded": run.succeeded})
     store.close()
@@ -263,15 +282,24 @@ def cmd_task_show(args) -> int:
     if task is None:
         print(f"no such task: {args.task_id}", file=sys.stderr)
         return 2
-    _print({"task": task, "attempts": store.attempts_for(args.task_id),
-            "usage": store.usage_total(args.task_id)})
+    # Rows are redacted on write; redact again so a database written by an older build,
+    # or by a caller that never registered secrets, cannot print a secret now.
+    _print(
+        store.redactor.redact(
+            {
+                "task": task,
+                "attempts": store.attempts_for(args.task_id),
+                "usage": store.usage_total(args.task_id),
+            }
+        )
+    )
     store.close()
     return 0
 
 
 def cmd_events(args) -> int:
     _, store = _open(args)
-    _print(store.events_for(task_id=args.task_id, limit=args.limit))
+    _print(store.redactor.redact(store.events_for(task_id=args.task_id, limit=args.limit)))
     store.close()
     return 0
 
@@ -421,9 +449,12 @@ def cmd_bench_run(args) -> int:
 def cmd_bench_blind(args) -> int:
     """Produce a blind review packet for one task's workers."""
     from .benchmark import build_blind_packet
-    from .redact import Redactor
 
     cfg, store = _open(args)
+    # Review packets carry diffs and check details, so they use the same redactor as the
+    # run rather than a fresh one that has never seen the configured secrets.
+    redactor = Redactor()
+    redactor.register_many(_registered_secrets(cfg))
     attempts = store.attempts_for(args.task_id)
     if not attempts:
         print(f"no attempts for task {args.task_id}", file=sys.stderr)
@@ -443,7 +474,6 @@ def cmd_bench_blind(args) -> int:
             "checks": payload.get("checks", []),
             "patch_diff": diff,
         })
-    redactor = Redactor()
     packet = build_blind_packet(workers, seed=args.seed or args.task_id, redact=redactor.redact_text)
     if args.mapping_out:
         Path(args.mapping_out).write_text(json.dumps(packet["mapping"], indent=2), encoding="utf-8")
@@ -468,7 +498,7 @@ def cmd_onboard(args) -> int:
     cfg, store = _open(args)
     orch = _orchestrator(cfg, store, auto_diagnose=False, keep=False)
     result = onboard_agent(orch, cfg.agent(args.agent_id), propose_only=not args.activate)
-    _print(result)
+    _print(orch.redactor.redact(result))
     store.close()
     return 0
 

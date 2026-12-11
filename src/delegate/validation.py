@@ -50,7 +50,7 @@ def _validation_profile(workspace: Path, state_dir: Path) -> IsolationProfile:
 class Validator:
     workspace: Path
     state_dir: Path
-    redactor: object | None = None
+    redactor: object | None = None  # Redactor; applied to every detail built from worker output
     results: list[CheckResult] = field(default_factory=list)
 
     def run(self, spec: ValidationSpec, *, timeout_s: float = 300.0) -> CheckResult:
@@ -143,6 +143,8 @@ class Validator:
         ok = run.result.exit_code == 0
         tail = (run.stdout or "").strip().splitlines()[-8:]
         detail = "" if ok else " | ".join(tail)[:800] or f"exit {run.result.exit_code}"
+        if not ok and self.redactor is not None:
+            detail = self.redactor.redact_text(detail)
         return CheckResult(spec.name, ok, detail, spec.mandatory)
 
     def run_all(self, specs: tuple[ValidationSpec, ...], *, timeout_s: float = 300.0) -> list[CheckResult]:

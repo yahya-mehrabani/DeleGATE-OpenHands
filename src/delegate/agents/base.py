@@ -12,6 +12,7 @@ protocol. Charter rule 1: nothing here names a vendor in the core task model.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -42,6 +43,22 @@ class AgentPlan:
     files: dict[Path, str] = field(default_factory=dict)
     declared_model: str = ""
     notes: list[str] = field(default_factory=list)
+
+
+def apply_env_allow(agent: AgentConfig, env: dict[str, str]) -> dict[str, str]:
+    """Add the agent's allow-listed host variables to an adapter's minimal environment.
+
+    ``setdefault`` is deliberate: the adapter's own values (``HOME``, ``PATH``, the XDG
+    directories) describe the sandbox and must never be replaced by the operator's host
+    values, so an allow-listed ``HOME`` cannot leak the real home directory into a worker.
+    """
+    for name in agent.env_allow:
+        if name in env:
+            continue
+        value = os.environ.get(name)
+        if value is not None:
+            env[name] = value
+    return env
 
 
 @dataclass(slots=True)

@@ -65,6 +65,20 @@ The test suite must stay offline and deterministic. Live-agent checks are manual
 - Always kill the process **group** and re-check for orphans after the leader exits.
 - `RLIMIT_NPROC` is per-uid; leave `Rlimits.processes` at 0 unless you understand the blast radius.
 
+## Secrets, environment and redaction
+
+- `Redactor` is the single choke point: events, attempt rows, audit rows, artifacts, CLI output
+  and blind-review packets all pass through it. Add a new sink, redact it there too.
+- The orchestrator owns the redactor and shares it with the store; a `Store` built by hand gets
+  a pattern-only redactor, which is why the orchestrator overrides `store.redactor`.
+- Operator secrets are registered by name through `secrets_env` (config) and never by value.
+  `delegate.cli._registered_secrets` is the only place that reads those values.
+- Check details come from validator stdout, which is worker-controlled text. They are redacted
+  when built; do not remove that step when adding a validation kind.
+- `agents[].env_allow` is the worker environment contract: adapter-set variables win, then
+  allow-listed names are copied from the operator's environment. Never let the host `HOME`,
+  `PATH` or XDG variables replace the sandbox's.
+
 ## Testing conventions
 
 - Real code paths only: no mocks of `policy`, `evidence`, `process` or `isolation`. Seeding
@@ -73,6 +87,14 @@ The test suite must stay offline and deterministic. Live-agent checks are manual
 - Adversarial cases belong in the suite: lying worker, hostile worker, malformed stream, orphan
   process, hung process, stale evidence, secret in output, binary patch, path traversal.
 - Landlock-dependent tests are skipped automatically when the backend is missing.
+
+## Environment gotchas after a sandbox reset
+
+- `pytest` and the package are user-installed: `python3 -m pip install --user pytest && python3 -m
+  pip install --user -e .`. Without `HOME` pointing at the user that owns them, `pytest` is not
+  importable.
+- `opencode` installs with `npm install -g --prefix ~/.local --allow-scripts=opencode-ai
+  opencode-ai`; the global prefix is unwritable and the postinstall script needs the flag.
 
 ## Common tasks
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from delegate.diagnostics import run_diagnostics
@@ -54,3 +56,21 @@ def test_diagnostics_are_audited(orch):
     run_diagnostics(orch, orch.config.agent("mock-ok"), timeout_s=60)
     actions = {row["action"] for row in orch.store.audit_log()}
     assert "diagnostics" in actions
+
+
+def test_diagnostics_do_not_retain_a_secret_the_agent_echoes(orch, monkeypatch):
+    """Diagnostic payloads keep agent text, so they are a redaction sink like any other."""
+    secret = "sk-live-DIAGEVIDENCE-0123456789"
+    monkeypatch.setenv("MOCK_SECRET", secret)
+    orch.redactor.register([secret])
+    # Only the orchestrator's redactor is registered, so this also pins the wiring:
+    # the registry must be handed that redactor, not left with a pattern-only default.
+    assert orch.evidence.redactor is orch.redactor
+    agent = replace(orch.config.agent("mock-secret"), env_allow=("PATH", "MOCK_SECRET"))
+
+    run_diagnostics(orch, agent, timeout_s=60)
+
+    blob = str([rec.payload for rec in orch.evidence.records(agent.id)])
+    assert "[REDACTED]" in blob
+    assert secret not in blob
+    assert "DIAGEVIDENCE" not in blob

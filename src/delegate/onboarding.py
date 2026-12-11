@@ -101,6 +101,9 @@ def onboard_agent(orch, agent: AgentConfig, *, propose_only: bool = True) -> dic
         argv0=agent.executable,
         limitations=limitations,
     )
+    redact = getattr(orch, "redactor", None)
+    if redact is not None:
+        text = redact.redact_text(text)
     out_dir = _guidance_dir(orch, agent.id, fingerprint)
     out_dir.mkdir(parents=True, exist_ok=True)
     guidance_path = out_dir / "GUIDANCE.md"
@@ -111,7 +114,7 @@ def onboard_agent(orch, agent: AgentConfig, *, propose_only: bool = True) -> dic
         "agent_id": agent.id,
         "fingerprint": fingerprint,
         "dimensions": dims,
-        "diagnostics": report.to_dict(),
+        "diagnostics": (redact.redact(report.to_dict()) if redact is not None else report.to_dict()),
         "guidance_path": str(guidance_path),
         "guidance_changed": previous != text,
         "status": "active" if (not propose_only and report.ok) else "proposed",

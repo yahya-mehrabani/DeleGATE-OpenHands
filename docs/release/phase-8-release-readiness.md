@@ -30,12 +30,12 @@ agents and platforms remain unsupported or unverified and are marked as such. No
 
 | Gate | Status | Evidence |
 |------|--------|----------|
-| Functional acceptance | **PASS** | `python3 -m pytest -q` → **178 passed, exit 0** (2026-12-11); live opencode task `succeeded` and its patch was approved and applied |
+| Functional acceptance | **PASS** | `python3 -m pytest -q` → **194 passed, exit 0** (2026-12-09); two live opencode tasks `succeeded`, one patch approved and applied, the applied patch verified with `pytest` in the target repo |
 | Security / isolation | **PASS** | All 12 abuse cases in the threat model have a passing named test; canaries run before every dispatch; fail-closed launcher verified |
 | Reliability / recovery | **PASS** | Timeout, cancel, orphan reaping, malformed output, crash recovery (`recover` → `unknown`) tested |
 | Performance / resource bounds | **PASS WITH LIMITS** | Bounded output and concurrency verified; no cgroup accounting (R2) |
 | Supply chain / licensing | **PASS** | No third-party runtime dependency and no vendored code; DeleGATE is Apache-2.0. `opencode` is installed separately by the operator and invoked as an external process, never bundled or redistributed, so DeleGATE creates no redistribution obligation for it. Its own licence was **not** reviewed here and is the operator's responsibility. |
-| Data lifecycle / privacy | **PASS WITH LIMITS** | Secret redaction in events + all artifacts; state is local; retention is operator-controlled (`~/.delegate`) |
+| Data lifecycle / privacy | **PASS WITH LIMITS** | Redaction covers every durable sink: events, events mirror, attempts, audit, artifacts, evidence records, agent profiles, guidance, CLI output and review packets. Verified end to end by running `diag`, `onboard` and `task run` against a mock agent that echoes a registered secret: no sink retained the value. State is local; retention is operator-controlled (`~/.delegate`) |
 | Packaging / install / rollback | **PASS** | `pip install -e .` verified; console script works; upgrade = reinstall + re-diagnose; uninstall documented |
 | Observability / operator docs | **PASS** | `doctor`, events, attempts, usage, audit, artifacts, runbook |
 | Usability / first run | **PASS WITH LIMITS** | Mock quickstart runs with no model; real agent needs an authenticated CLI |
@@ -65,7 +65,7 @@ agents and platforms remain unsupported or unverified and are marked as such. No
 
 ```
 $ python3 -m pytest -q
-178 passed, exit 0                       (2026-12-11)
+194 passed, exit 0                       (2026-12-09)
 
 $ delegate --config examples/delegate.opencode.json doctor
 landlock_abi 4, verification.ok true, 2 agents resolved
@@ -116,6 +116,7 @@ third party. No such test would be safe or authorized here.
 ## 7. Known limitations carried into the release
 
 1. Read confidentiality is not provided (R1): the worker can read world-readable host files.
+   Redaction protects what the worker *reports*, not what it can read.
 2. Allowed ports are reachable on any host (R3); no egress proxy.
 3. A worker can weaken tests other than the restored fixture files (R4).
 4. No per-worker CPU accounting (R2); rlimits + bounded concurrency only.
@@ -133,7 +134,8 @@ third party. No such test would be safe or authorized here.
 4. For an agent that needs model egress, the task must set `approve_shared_network: true` and list
    `network_egress` in `approved_effects`; otherwise policy refuses the dispatch by design.
 4. Decide deliberately whether to set `policy.allow_unattended` and a cost ceiling.
-5. Commit the repository (not done here; the working tree is intentionally left uncommitted).
+5. Commit the repository. DeleGATE never stages, commits or pushes on its own; the operator
+   does that explicitly.
 
 ## 9. Artifact and repository state
 

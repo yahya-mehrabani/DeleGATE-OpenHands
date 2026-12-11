@@ -11,7 +11,14 @@ import sys
 from pathlib import Path
 
 from ..config import AgentConfig
-from .base import AgentPlan, AgentRequest, BaseAdapter, ParsedStream, WorkerEvent
+from .base import (
+    AgentPlan,
+    AgentRequest,
+    BaseAdapter,
+    ParsedStream,
+    WorkerEvent,
+    apply_env_allow,
+)
 
 MOCK_MODULE = "delegate.agents.mock_worker"
 
@@ -49,6 +56,7 @@ class MockAdapter(BaseAdapter):
             "PYTHONDONTWRITEBYTECODE": "1",
             "MOCK_SCENARIO": scenario,
         }
+        apply_env_allow(agent, env)
         return AgentPlan(
             argv=argv,
             env=env,

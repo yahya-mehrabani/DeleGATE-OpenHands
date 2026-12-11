@@ -20,7 +20,15 @@ import json
 from pathlib import Path
 
 from ..config import AgentConfig
-from .base import AgentPlan, AgentRequest, BaseAdapter, ParsedStream, WorkerEvent, resolve_executable
+from .base import (
+    AgentPlan,
+    AgentRequest,
+    BaseAdapter,
+    ParsedStream,
+    WorkerEvent,
+    apply_env_allow,
+    resolve_executable,
+)
 
 #: Tools denied in every mode: web fetch and nested sub-agent spawning.
 _ALWAYS_DENY = {"webfetch": "deny", "websearch": "deny", "task": "deny"}
@@ -82,6 +90,7 @@ class OpencodeAdapter(BaseAdapter):
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "DO_NOT_TRACK": "1",
         }
+        apply_env_allow(agent, env)
         for d in ("data", "config", "cache", "state", "tmp"):
             (state / d).mkdir(parents=True, exist_ok=True)
         return AgentPlan(

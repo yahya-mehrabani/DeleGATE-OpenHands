@@ -157,6 +157,10 @@ allowed only because the task approves the `network_egress` effect. Artifacts la
 4. **Unattended mode is off.** `policy.allow_unattended` defaults to `false`; enabling it is an
    operator decision made with the isolation evidence in hand.
 5. **Nothing is applied automatically.** `accept --apply` re-checks the patch and audits who did it.
+6. **Secrets are scrubbed, not inherited.** List the variables to protect in
+   `secrets_env`; their values are registered with the redactor and never handed to a worker.
+   Key-shaped strings are scrubbed even without registration. See
+   `docs/operations/configuration.md`.
 
 ## Command surface
 
@@ -167,11 +171,12 @@ allowed only because the task approves the `network_egress` effect. Artifacts la
 | `agents` | per-agent fingerprint and evidence status (`verified` / `stale` / `not tested`) |
 | `diag <agent>` | run capability diagnostics and record evidence |
 | `task validate <file>` | parse a task, check the DAG, print the stage order |
-| `task run <file>` | execute a task (`--json`, `--auto-diagnose`, `--select-rule`, `--keep-workspaces`) |
+| `task run <file>` | execute a task (`--json`, `--auto-diagnose`, `--select-rule`, `--keep-workspaces`, `--retry`) |
 | `task list` / `task show` | inventory and per-task attempts and usage |
 | `events <task>` | structured events for a task |
 | `accept <task> <worker>` | validate (add `--apply`) a worker patch — human step |
 | `bench run <suite>` / `bench report` | reproducible trials, Wilson intervals, stored reports |
+| `bench blind <task>` | shuffled, redacted review packet for cross-agent comparison |
 | `onboard <agent>` | diagnose, write a guidance proposal, detect drift later |
 | `recover` | orphaned attempts become `unknown`, stale workspaces removed |
 | `release-check` | release gates computed from live state |
@@ -185,7 +190,7 @@ src/delegate/
   agents/{base,mock,mock_worker,opencode,registry}.py
   workspace.py diagnostics.py selection.py benchmark.py onboarding.py release.py
   store.py events.py redact.py cli.py
-tests/           131 tests (unit, contract, integration, adversarial)
+tests/           194 tests (unit, contract, integration, adversarial)
 examples/        configurations and tasks
 docs/
   charter.md decision-register.md
@@ -197,7 +202,7 @@ docs/
   execution/      roadmap, task ledger, assumptions and blockers, checkpoints
   implementation/ phase 3–7 report
   release/        release readiness, risk register
-  operations/     operator runbook
+  operations/     operator runbook, configuration reference
 ```
 
 ## Limitations (explicit)

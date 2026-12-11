@@ -174,3 +174,41 @@ def test_network_agent_denied_when_policy_forbids_shared_egress(tmp_path: Path):
         _req(network="model_egress", task_approves_shared_network=True, approved_effects=("network_egress",))
     )
     assert not decision.allow and decision.rule == "network.shared_egress_not_permitted"
+
+
+def test_worker_environment_is_the_allow_list_only(tmp_path: Path, monkeypatch):
+    """A host variable is invisible to a worker unless the agent allows it by name."""
+    from delegate.agents.base import AgentRequest, apply_env_allow
+    from delegate.agents.mock import MockAdapter
+
+    monkeypatch.setenv("DELEGATE_HOST_ONLY_TOKEN", "host-value-should-not-travel")
+    monkeypatch.setenv("DELEGATE_ALLOWED_FLAG", "visible")
+    agent = mock_agent("mock-ok", env_allow=("PATH", "DELEGATE_ALLOWED_FLAG"))
+    plan = MockAdapter().build(
+        agent,
+        AgentRequest(
+            task_id="t", attempt_id="a", worker_id="w", prompt="p",
+            workspace=tmp_path, state_dir=tmp_path / "state", timeout_s=5,
+        ),
+    )
+    assert plan.env["DELEGATE_ALLOWED_FLAG"] == "visible"
+    assert "DELEGATE_HOST_ONLY_TOKEN" not in plan.env
+
+
+def test_allow_listed_home_cannot_replace_the_sandbox_home(tmp_path: Path, monkeypatch):
+    """HOME is what the sandbox redirects; an allow-listed HOME must not undo that."""
+    from delegate.agents.base import AgentRequest, apply_env_allow
+    from delegate.agents.mock import MockAdapter
+
+    monkeypatch.setenv("HOME", "/root")
+    agent = mock_agent("mock-ok", env_allow=("HOME",))
+    state = tmp_path / "state"
+    plan = MockAdapter().build(
+        agent,
+        AgentRequest(
+            task_id="t", attempt_id="a", worker_id="w", prompt="p",
+            workspace=tmp_path, state_dir=state, timeout_s=5,
+        ),
+    )
+    assert plan.env["HOME"] == str(state)
+    assert apply_env_allow(agent, {"HOME": "/sandbox"})["HOME"] == "/sandbox"

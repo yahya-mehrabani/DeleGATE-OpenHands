@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .errors import StoreError
+from .redact import Redactor
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -59,8 +60,9 @@ CREATE TABLE IF NOT EXISTS idempotency (
 
 
 class Store:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, redactor: Redactor | None = None) -> None:
         self.path = Path(path)
+        self.redactor = redactor or Redactor()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -148,7 +150,7 @@ class Store:
                                         state, outcome, payload, created_at, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (attempt_id, task_id, stage_id, agent_id, worker_id, fingerprint, state, outcome,
-                 json.dumps(payload), now, now),
+                 json.dumps(self.redactor.redact(payload)), now, now),
             )
         except sqlite3.IntegrityError as exc:
             raise StoreError(f"attempt/worker already dispatched: {attempt_id}/{worker_id}") from exc
@@ -169,7 +171,7 @@ class Store:
         else:
             self._exec(
                 "UPDATE attempts SET state=?, outcome=?, payload=?, updated_at=? WHERE id=?",
-                (state, outcome, json.dumps(payload), time.time(), attempt_id),
+                (state, outcome, json.dumps(self.redactor.redact(payload)), time.time(), attempt_id),
             )
 
     def get_attempt(self, attempt_id: str) -> dict[str, Any] | None:
@@ -318,7 +320,13 @@ class Store:
     def audit(self, actor: str, action: str, target: str, detail: dict[str, Any]) -> None:
         self._exec(
             "INSERT INTO audit(ts, actor, action, target, detail) VALUES (?,?,?,?,?)",
-            (time.time(), actor, action, target, json.dumps(detail, sort_keys=True, default=str)),
+            (
+                time.time(),
+                actor,
+                action,
+                target,
+                json.dumps(self.redactor.redact(detail), sort_keys=True, default=str),
+            ),
         )
 
     def audit_log(self, limit: int = 200) -> list[dict[str, Any]]:
@@ -343,7 +351,7 @@ class Store:
     def put_agent(self, agent_id: str, payload: dict[str, Any]) -> None:
         self._exec(
             "INSERT OR REPLACE INTO agents(id, payload, updated_at) VALUES (?,?,?)",
-            (agent_id, json.dumps(payload, default=str), time.time()),
+            (agent_id, json.dumps(self.redactor.redact(payload), default=str), time.time()),
         )
 
     def get_agent(self, agent_id: str) -> dict[str, Any] | None:

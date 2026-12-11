@@ -253,8 +253,11 @@ class Orchestrator:
         self.redactor.register_many(secrets)
         self.log = log or EventLog()
         self.log.redactor = self.redactor
+        # The orchestrator is the only component that knows the registered secrets, so the
+        # store shares its redactor rather than keeping a second, secret-blind one.
+        store.redactor = self.redactor
         self.log.sink = store.add_event
-        self.evidence = EvidenceRegistry(store)
+        self.evidence = EvidenceRegistry(store, redactor=self.redactor)
         self.policy = PolicyEngine(config)
         self.provisioner = WorkspaceProvisioner(config.workspaces_path)
         self.auto_diagnose = auto_diagnose
@@ -640,7 +643,7 @@ class Orchestrator:
         if unknown:
             self.log.emit(
                 "stage.unknown_agent",
-                Correlation(task_id="", stage_id=stage.id),
+                Correlation(task_id=spec.id, stage_id=stage.id),
                 unknown=unknown,
                 known=sorted(by_id),
             )
@@ -681,6 +684,7 @@ class Orchestrator:
             result.duration_s = round(time.time() - started, 3)
             self._persist_worker(spec, stage, agent, result, patch=None, parsed=None, process=None)
             self.log.emit("worker.probe_failed", corr, reason=str(exc))
+            self.log.emit("worker.finished", corr, outcome=str(result.outcome), reasons=result.reasons)
             return result
         fingerprint = compute_fingerprint(dims)
         result = WorkerResult(
@@ -771,6 +775,9 @@ class Orchestrator:
                 result.duration_s = round(time.time() - started, 3)
                 self._persist_worker(spec, stage, agent, result, patch=None, parsed=None, process=None)
                 self.log.emit("worker.denied", corr, rule=decision.rule, reasons=decision.reasons)
+                self.log.emit(
+                    "worker.finished", corr, outcome=str(result.outcome), reasons=result.reasons
+                )
                 return result
 
             request = AgentRequest(
@@ -812,7 +819,9 @@ class Orchestrator:
             parsed = adapter.parse(supervised.lines)
             parsed.parse_errors += 0
             patch = capture_patch(workspace.path)
-            checks = Validator(workspace.path, workspace.state_dir / "validation").run_all(
+            checks = Validator(
+                workspace.path, workspace.state_dir / "validation", redactor=self.redactor
+            ).run_all(
                 stage.validation, timeout_s=min(300.0, stage.timeout_s)
             )
 
@@ -860,6 +869,19 @@ class Orchestrator:
                 cancelled=supervised.result.cancelled,
                 orphans_killed=supervised.result.orphans_killed,
                 parse_errors=parsed.parse_errors,
+                reasons=result.reasons,
+            )
+        except Exception as exc:  # noqa: BLE001 - a worker error is an outcome, not a crash
+            # Provisioning, adapter planning and spawning can fail for ordinary reasons
+            # (missing binary, unwritable workspace). That is a failed worker, recorded
+            # as one, rather than an exception that aborts the whole stage.
+            result.outcome = Outcome.FAILED
+            result.reasons = [f"worker error: {type(exc).__name__}: {exc}"]
+            self.log.emit(
+                "worker.finished",
+                corr,
+                outcome=str(result.outcome),
+                error=f"{type(exc).__name__}: {exc}",
                 reasons=result.reasons,
             )
         finally:

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .agents.base import AgentRequest
+from .agents.base import AgentRequest, agent_read_paths
 from .agents.registry import get_adapter
 from .config import AgentConfig
 from .ids import new_id
@@ -93,7 +93,7 @@ def _run_probe(orch, agent: AgentConfig, prompt: str, *, workspace: Path, state:
         backend=orch.config.isolation.backend,
         workspace=workspace,
         state_dirs=(state,),
-        read_only_paths=READ_PATHS,
+        read_only_paths=agent_read_paths(agent, READ_PATHS),
         network="ports" if agent.network != "none" else "none",
         allowed_ports=ports,
         rlimits=Rlimits(cpu_seconds=180, memory_mb=orch.config.isolation.memory_mb,

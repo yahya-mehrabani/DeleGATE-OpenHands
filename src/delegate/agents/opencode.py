@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 
 from ..config import AgentConfig
-from .base import AgentPlan, AgentRequest, BaseAdapter, ParsedStream, WorkerEvent
+from .base import AgentPlan, AgentRequest, BaseAdapter, ParsedStream, WorkerEvent, resolve_executable
 
 #: Tools denied in every mode: web fetch and nested sub-agent spawning.
 _ALWAYS_DENY = {"webfetch": "deny", "websearch": "deny", "task": "deny"}
@@ -55,7 +55,7 @@ class OpencodeAdapter(BaseAdapter):
     def build(self, agent: AgentConfig, request: AgentRequest) -> AgentPlan:
         port = request.local_port or 0
         argv = [
-            agent.executable,
+            resolve_executable(agent.executable),
             "run",
             "--format",
             "json",

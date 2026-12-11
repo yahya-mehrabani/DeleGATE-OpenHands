@@ -11,6 +11,8 @@ can grant or refuse permission lives here and nowhere else.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,6 +47,13 @@ class PolicyRequest:
     budget: BudgetState = field(default_factory=BudgetState)
     current_concurrency: int = 0
     agent_enabled: bool = True
+    #: Identity of the envelope that will actually be spawned. Policy refuses a
+    #: verification whose binding does not match these values.
+    isolation_instance_id: str = ""
+    isolation_fingerprint: str = ""
+    #: Fingerprints of earlier stages this stage must stay independent of, mapped to
+    #: the fingerprint that produced them. A review stage may not be its own author.
+    independence_from: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -63,10 +72,38 @@ class Decision:
         }
 
 
+def policy_digest(config: Config) -> str:
+    """Stable digest of the security-relevant policy, for audit records.
+
+    Selector preferences are excluded: a selector may change *who* runs, never what
+    is permitted, so it must not change the policy version recorded against a decision.
+    """
+    p = config.policy
+    payload = {
+        "require_isolation": p.require_isolation,
+        "require_fresh_evidence": p.require_fresh_evidence,
+        "require_verified_approval": p.require_verified_approval,
+        "allowed_permission_modes": sorted(p.allowed_permission_modes),
+        "allow_shared_network": p.allow_shared_network,
+        "allow_unattended": p.allow_unattended,
+        "max_concurrency": p.max_concurrency,
+        "budget": {
+            "max_workers": p.budget.max_workers,
+            "max_total_cost_usd": p.budget.max_total_cost_usd,
+            "max_wall_clock_s": p.budget.max_wall_clock_s,
+        },
+        "isolation_backend": config.isolation.backend,
+        "evidence_ttl_hours": p.evidence_ttl_hours,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "pol-" + hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
 class PolicyEngine:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.policy = config.policy
+        self.digest = policy_digest(config)
 
     def evaluate(self, req: PolicyRequest) -> Decision:
         p = self.policy
@@ -88,6 +125,27 @@ class PolicyEngine:
                 return Decision(False, "isolation.failed", [f"isolation canary failed: {req.isolation.detail}"])
             if req.isolation.backend == "none":
                 return Decision(False, "isolation.backend_none", ["backend 'none' cannot satisfy require_isolation"])
+            # A bare boolean is not evidence: the verification must name the instance
+            # it ran in and the envelope semantics it exercised, and both must match
+            # the envelope about to be spawned.
+            if not req.isolation.bound:
+                return Decision(
+                    False,
+                    "isolation.unbound",
+                    ["isolation verification carries no instance id / fingerprint"],
+                )
+            if req.isolation_instance_id and req.isolation.instance_id != req.isolation_instance_id:
+                return Decision(
+                    False,
+                    "isolation.instance_mismatch",
+                    [f"verified instance {req.isolation.instance_id} != dispatch instance {req.isolation_instance_id}"],
+                )
+            if req.isolation_fingerprint and req.isolation.fingerprint != req.isolation_fingerprint:
+                return Decision(
+                    False,
+                    "isolation.fingerprint_mismatch",
+                    [f"verified envelope {req.isolation.fingerprint} != dispatch envelope {req.isolation_fingerprint}"],
+                )
 
         if req.network not in ("none", "model_egress"):
             return Decision(False, "network.unknown_mode", [f"unknown network mode {req.network!r}"])
@@ -116,6 +174,14 @@ class PolicyEngine:
             if not req.evidence.ok:
                 return Decision(False, "evidence.stale", list(req.evidence.reasons))
 
+        for stage_id, author_fingerprint in req.independence_from.items():
+            if author_fingerprint and author_fingerprint == req.agent_id:
+                return Decision(
+                    False,
+                    "independence.same_author",
+                    [f"stage must be independent of {stage_id}, which this agent produced"],
+                )
+
         extra = set(req.requested_effects) - set(req.approved_effects)
         if extra:
             return Decision(False, "effects.out_of_scope", [f"not approved: {sorted(extra)}"])
@@ -136,11 +202,17 @@ class PolicyEngine:
             "allow",
             ["all deterministic policy conditions satisfied"],
             constraints={
+                "policy_digest": self.digest,
                 "nested_spawn": False,
                 "network": req.network,
                 "permission_mode": req.permission_mode,
                 "isolation_backend": req.isolation.backend if req.isolation else None,
                 "isolation_abi": req.isolation.abi if req.isolation else None,
+                # Recorded on every dispatch so the residual risk travels with the
+                # result instead of living only in documentation.
+                "udp_egress": "unmediated" if req.network != "none" else "denied",
+                "isolation_instance_id": req.isolation_instance_id,
+                "isolation_fingerprint": req.isolation_fingerprint,
             },
         )
 

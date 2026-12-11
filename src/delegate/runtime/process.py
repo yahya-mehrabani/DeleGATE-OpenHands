@@ -42,7 +42,6 @@ class SpawnSpec:
     stdout_limit: int = 4_000_000
     stderr_limit: int = 1_000_000
     on_line: LineHandler | None = None
-    allow_unverified_isolation: bool = False
     label: str = ""
 
 
@@ -134,7 +133,8 @@ class ProcessSupervisor:
     def run(self, spec: SpawnSpec) -> SupervisedRun:
         import subprocess
 
-        if not spec.allow_unverified_isolation and spec.profile.backend == "none":
+        if spec.profile.backend == "none":
+            # No flag can relax this: an unisolated spawn is not a policy choice.
             raise RuntimeError("refusing to spawn without an isolation envelope")
 
         started = time.monotonic()

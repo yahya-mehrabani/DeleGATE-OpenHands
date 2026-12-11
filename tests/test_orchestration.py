@@ -218,3 +218,17 @@ def test_concurrent_isolation_verification_of_the_same_agent(orch):
         thread.join()
     assert len(results) == 4
     assert all(v.ok for v in results), [v.detail for v in results]
+
+
+def test_crash_after_correct_work_succeeds_with_warning(seeded: Orchestrator):
+    """A worker that dies by signal after doing correct work is not silently failed.
+
+    The verdict follows the objective checks, and the abnormal exit is surfaced so an
+    operator can tell a clean run from one that segfaulted on shutdown.
+    """
+    result = run(seeded, fix_task(["mock-crash"]))
+    worker = result.workers[0]
+    assert worker.outcome == Outcome.SUCCEEDED
+    assert worker.process is not None and worker.process.signal
+    assert any("signal" in w for w in worker.warnings)
+    assert "process_completed" not in worker.completion

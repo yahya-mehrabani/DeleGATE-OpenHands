@@ -28,6 +28,7 @@ from .ids import new_id
 from .isolation.base import backend_available, landlock_abi, ProbeListener, profile_for, verify_profile
 from .orchestration import Orchestrator
 from .store import Store
+from .strictjson import StrictJSONError, loads_strict_file
 from .tasks import TaskSpec
 from .workspace import apply_patch
 
@@ -199,14 +200,14 @@ def cmd_diag(args) -> int:
 
 # ----------------------------------------------------------------------- task
 def cmd_task_validate(args) -> int:
-    spec = TaskSpec.from_dict(json.loads(Path(args.file).read_text(encoding="utf-8")))
+    spec = TaskSpec.from_dict(loads_strict_file(args.file))
     _print({"ok": True, "order": spec.topological_order(), "task": spec.to_dict()})
     return 0
 
 
 def cmd_task_run(args) -> int:
     cfg, store = _open(args)
-    spec = TaskSpec.from_dict(json.loads(Path(args.file).read_text(encoding="utf-8")))
+    spec = TaskSpec.from_dict(loads_strict_file(args.file))
     cancel = threading.Event()
 
     def _sigint(_signum, _frame):
@@ -228,9 +229,13 @@ def cmd_task_run(args) -> int:
                 f"({res.duration_s}s)",
                 file=sys.stderr,
             )
+            for warning in res.warnings:
+                print(f"    ! {warning}", file=sys.stderr)
 
     try:
-        run = orch.run_task(spec, cancel_event=cancel, on_worker_done=on_done, selector=selector)
+        run = orch.run_task(
+            spec, cancel_event=cancel, on_worker_done=on_done, selector=selector, retry=args.retry
+        )
     finally:
         signal.signal(signal.SIGINT, previous)
 
@@ -272,32 +277,122 @@ def cmd_events(args) -> int:
 
 
 # --------------------------------------------------------------------- accept
-def cmd_accept(args) -> int:
-    cfg, store = _open(args)
-    attempt = store.get_attempt(args.attempt_id) or next(
+def _resolve_attempt(store, args):
+    return store.get_attempt(getattr(args, "attempt_id", "") or "") or next(
         (a for a in store.attempts_for(args.task_id) if a["worker_id"] == args.worker_id), None
     )
-    if attempt is None:
-        print("no such attempt/worker", file=sys.stderr)
-        return 2
+
+
+def _patch_text(attempt) -> str | None:
     artifact = Path(attempt["payload"].get("artifact_path", ""))
     patch_file = artifact / "patch.diff"
     if not patch_file.exists():
-        print(f"no patch artifact at {patch_file}", file=sys.stderr)
+        return None
+    return patch_file.read_text(encoding="utf-8")
+
+
+def cmd_approve(args) -> int:
+    """Issue a receipt that authorizes exactly one patch, once."""
+    from .approval import ApprovalError, approval_key, issue
+
+    cfg, store = _open(args)
+    attempt = _resolve_attempt(store, args)
+    if attempt is None:
+        print("no such attempt/worker", file=sys.stderr)
+        store.close()
         return 2
-    diff = patch_file.read_text(encoding="utf-8")
+    diff = _patch_text(attempt)
+    if diff is None:
+        print("no patch artifact to approve", file=sys.stderr)
+        store.close()
+        return 2
+    try:
+        receipt = issue(
+            task_id=attempt["task_id"],
+            worker_id=attempt["worker_id"],
+            diff_text=diff,
+            operator=args.by,
+            ttl_s=args.ttl,
+            key=approval_key(),
+        )
+    except (ApprovalError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        store.close()
+        return 2
+    store.put_approval(receipt.to_dict())
+    store.audit(args.by, "approval.issued", receipt.approval_id, {
+        "task_id": receipt.task_id,
+        "worker_id": receipt.worker_id,
+        "patch_sha256": receipt.patch_sha256,
+        "identity_verified": receipt.identity_verified,
+        "expires_at": receipt.expires_at,
+    })
+    _print({"approval": receipt.to_dict()})
+    store.close()
+    return 0
+
+
+def cmd_accept(args) -> int:
+    from .approval import ApprovalError, ApprovalReceipt, approval_key, check
+
+    cfg, store = _open(args)
+    attempt = _resolve_attempt(store, args)
+    if attempt is None:
+        print("no such attempt/worker", file=sys.stderr)
+        return 2
+    diff = _patch_text(attempt)
+    if diff is None:
+        print(f"no patch artifact for worker {attempt['worker_id']}", file=sys.stderr)
+        return 2
     task = store.get_task(attempt["task_id"])
     repo = Path(task["payload"].get("repo") or ".") if task else Path(".")
-    if args.apply:
-        ok, detail = apply_patch(repo, diff, check_only=False)
-        store.audit(args.actor, "patch.applied" if ok else "patch.apply_failed", attempt["worker_id"],
-                    {"repo": str(repo), "detail": detail[:300]})
-        print(json.dumps({"applied": ok, "detail": detail}, indent=2))
+
+    if not args.apply:
+        ok, detail = apply_patch(repo, diff, check_only=True)
+        store.audit(args.actor, "patch.validated", attempt["worker_id"], {"repo": str(repo), "ok": ok})
+        print(json.dumps({"would_apply": ok, "detail": detail, "hint": "approve then re-run with --apply --approval <id>"}, indent=2))
         store.close()
         return 0 if ok else 1
-    ok, detail = apply_patch(repo, diff, check_only=True)
-    store.audit(args.actor, "patch.validated", attempt["worker_id"], {"repo": str(repo), "ok": ok})
-    print(json.dumps({"would_apply": ok, "detail": detail, "hint": "re-run with --apply to apply"}, indent=2))
+
+    # Applying is consequential: it needs a receipt bound to this exact patch.
+    if not args.approval:
+        print("refusing to apply without an approval receipt (run `delegate approve ...` first)", file=sys.stderr)
+        store.close()
+        return 3
+    row = store.get_approval(args.approval)
+    if row is None:
+        print(f"no such approval: {args.approval}", file=sys.stderr)
+        store.close()
+        return 3
+    receipt = ApprovalReceipt(**row["payload"])
+    try:
+        check(
+            receipt,
+            task_id=attempt["task_id"],
+            worker_id=attempt["worker_id"],
+            diff_text=diff,
+            require_verified_identity=cfg.policy.require_verified_approval,
+            key=approval_key(),
+            consumed=row["consumed"],
+        )
+    except ApprovalError as exc:
+        store.audit(args.actor, "patch.apply_refused", attempt["worker_id"], {"code": exc.code, "detail": exc.message})
+        print(str(exc), file=sys.stderr)
+        store.close()
+        return 3
+    if not store.consume_approval(receipt.approval_id, actor=args.actor):
+        print("approval was consumed by a concurrent request", file=sys.stderr)
+        store.close()
+        return 3
+    ok, detail = apply_patch(repo, diff, check_only=False)
+    store.audit(args.actor, "patch.applied" if ok else "patch.apply_failed", attempt["worker_id"], {
+        "repo": str(repo),
+        "approval_id": receipt.approval_id,
+        "operator": receipt.operator,
+        "identity_verified": receipt.identity_verified,
+        "detail": detail[:300],
+    })
+    print(json.dumps({"applied": ok, "detail": detail, "approval_id": receipt.approval_id}, indent=2))
     store.close()
     return 0 if ok else 1
 
@@ -316,9 +411,44 @@ def cmd_bench_run(args) -> int:
 
     cfg, store = _open(args)
     orch = _orchestrator(cfg, store, auto_diagnose=args.auto_diagnose, keep=False)
-    suite = json.loads(Path(args.suite).read_text(encoding="utf-8"))
+    suite = loads_strict_file(args.suite)
     result = run_benchmark_suite(orch, suite, trials=args.trials)
     _print(result)
+    store.close()
+    return 0
+
+
+def cmd_bench_blind(args) -> int:
+    """Produce a blind review packet for one task's workers."""
+    from .benchmark import build_blind_packet
+    from .redact import Redactor
+
+    cfg, store = _open(args)
+    attempts = store.attempts_for(args.task_id)
+    if not attempts:
+        print(f"no attempts for task {args.task_id}", file=sys.stderr)
+        store.close()
+        return 2
+    workers = []
+    for attempt in attempts:
+        payload = attempt["payload"]
+        artifact = Path(payload.get("artifact_path", ""))
+        diff = ""
+        if artifact.is_dir() and (artifact / "patch.diff").exists():
+            diff = (artifact / "patch.diff").read_text(encoding="utf-8")
+        workers.append({
+            "worker_id": payload.get("worker_id", attempt["worker_id"]),
+            "outcome": payload.get("outcome"),
+            "completion": payload.get("completion", []),
+            "checks": payload.get("checks", []),
+            "patch_diff": diff,
+        })
+    redactor = Redactor()
+    packet = build_blind_packet(workers, seed=args.seed or args.task_id, redact=redactor.redact_text)
+    if args.mapping_out:
+        Path(args.mapping_out).write_text(json.dumps(packet["mapping"], indent=2), encoding="utf-8")
+        packet = {**packet, "mapping": f"written to {args.mapping_out}"}
+    _print(packet)
     store.close()
     return 0
 
@@ -390,6 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--auto-diagnose", action="store_true", help="run diagnostics for agents lacking evidence")
     tr.add_argument("--keep-workspaces", action="store_true")
     tr.add_argument("--select-rule", default="", help="rule-based selection: eligible|cheapest|fastest")
+    tr.add_argument("--retry", action="store_true", help="re-dispatch an existing task as a new attempt")
     tr.set_defaults(func=cmd_task_run)
     tl = tsub.add_parser("list", help="list tasks")
     tl.add_argument("--limit", type=int, default=20)
@@ -403,11 +534,20 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--limit", type=int, default=500)
     e.set_defaults(func=cmd_events)
 
-    ac = sub.add_parser("accept", help="validate or apply a worker patch (human approval step)")
+    ap = sub.add_parser("approve", help="issue a single-use receipt for one worker patch")
+    ap.add_argument("task_id")
+    ap.add_argument("worker_id")
+    ap.add_argument("--attempt-id", default="")
+    ap.add_argument("--by", required=True, help="operator identity recorded on the receipt")
+    ap.add_argument("--ttl", type=float, default=3600.0, help="receipt lifetime in seconds")
+    ap.set_defaults(func=cmd_approve)
+
+    ac = sub.add_parser("accept", help="validate a worker patch, or apply it with an approval receipt")
     ac.add_argument("task_id")
     ac.add_argument("worker_id")
     ac.add_argument("--attempt-id", default="")
     ac.add_argument("--apply", action="store_true", help="actually apply the patch to the task repo")
+    ac.add_argument("--approval", default="", help="approval receipt id from `delegate approve`")
     ac.add_argument("--actor", default=os.environ.get("USER", "operator"))
     ac.set_defaults(func=cmd_accept)
 
@@ -418,6 +558,12 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--trials", type=int, default=1)
     br.add_argument("--auto-diagnose", action="store_true")
     br.set_defaults(func=cmd_bench_run)
+    bb = bsub.add_parser("blind", help="build a blind review packet for a task's workers")
+    bb.add_argument("task_id")
+    bb.add_argument("--seed", default="")
+    bb.add_argument("--mapping-out", default="", help="write the label->worker mapping here")
+    bb.set_defaults(func=cmd_bench_blind)
+
     bre = bsub.add_parser("report", help="summarise stored benchmark reports")
     bre.add_argument("--dir", default="")
     bre.set_defaults(func=cmd_bench_report)

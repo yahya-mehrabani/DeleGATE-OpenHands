@@ -49,5 +49,14 @@ class StoreError(DelegateError):
     """Persistence failed or the stored state is inconsistent."""
 
 
+class DuplicateDispatch(DelegateError):
+    """An idempotency key or stage claim says this work is already in flight."""
+
+    def __init__(self, what: str, owner: str) -> None:
+        super().__init__(f"{what} already claimed by {owner}")
+        self.what = what
+        self.owner = owner
+
+
 class AdapterError(DelegateError):
     """An agent adapter could not build or parse an invocation."""

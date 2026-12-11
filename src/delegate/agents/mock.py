@@ -26,6 +26,7 @@ SCENARIOS = (
     "orphan",
     "secret",
     "tool",
+    "crash-after-fix",
 )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import resource
@@ -224,10 +225,16 @@ class IsolationProfile:
     rlimits: Rlimits = field(default_factory=Rlimits)
     env: tuple[tuple[str, str], ...] = ()
     version: str = ""
+    instance_id: str = ""
+
+    @property
+    def fingerprint(self) -> str:
+        return profile_fingerprint(self)
 
     def to_json(self) -> dict[str, object]:
         return {
             "name": self.name,
+            "instance_id": self.instance_id,
             "backend": self.backend,
             "writable_paths": list(self.writable_paths),
             "readable_paths": list(self.readable_paths),
@@ -263,11 +270,14 @@ class IsolationProfile:
             ),
             env=tuple((str(k), str(v)) for k, v in d.get("env", ())),
             version=str(d.get("version", "")),
+            instance_id=str(d.get("instance_id", "")),
         )
 
     def describe(self) -> dict[str, object]:
         return {
             "name": self.name,
+            "instance_id": self.instance_id,
+            "fingerprint": self.fingerprint,
             "backend": self.backend,
             "network": self.network,
             "allowed_ports": list(self.allowed_ports),
@@ -280,11 +290,25 @@ class IsolationProfile:
 
 @dataclass(frozen=True)
 class IsolationVerification:
+    """Result of running the canary suite inside one concrete envelope instance.
+
+    ``instance_id`` and ``fingerprint`` bind the result to the profile that was
+    actually executed. Policy refuses a verification that lacks this binding or whose
+    binding does not match the profile about to be spawned, so a caller cannot obtain
+    an "ok" by constructing one.
+    """
+
     ok: bool
     backend: str
     abi: int
     checks: dict[str, bool]
     detail: str = ""
+    instance_id: str = ""
+    fingerprint: str = ""
+
+    @property
+    def bound(self) -> bool:
+        return bool(self.instance_id) and bool(self.fingerprint)
 
     def describe(self) -> dict[str, object]:
         return {
@@ -293,7 +317,42 @@ class IsolationVerification:
             "abi": self.abi,
             "checks": dict(self.checks),
             "detail": self.detail,
+            "instance_id": self.instance_id,
+            "fingerprint": self.fingerprint,
         }
+
+
+def profile_fingerprint(profile: IsolationProfile) -> str:
+    """Digest of the envelope's semantics, stable across processes and machines.
+
+    Paths are included verbatim because moving a writable root changes what the
+    boundary means. The Landlock ABI and the launcher digest are included because the
+    same profile is enforced differently by a different kernel or launcher build.
+    """
+    launcher = Path(__file__).with_name("enter.py")
+    try:
+        launcher_digest = hashlib.sha256(launcher.read_bytes()).hexdigest()[:16]
+    except OSError:  # pragma: no cover - launcher always ships with the package
+        launcher_digest = "missing"
+    payload = {
+        "backend": profile.backend,
+        "writable": sorted(profile.writable_paths),
+        "readable": sorted(profile.readable_paths),
+        "network": profile.network,
+        "ports": sorted(profile.allowed_ports),
+        "rlimits": {
+            "cpu": profile.rlimits.cpu_seconds,
+            "mem": profile.rlimits.memory_mb,
+            "fsize": profile.rlimits.file_size_mb,
+            "nproc": profile.rlimits.processes,
+            "nofile": profile.rlimits.open_files,
+        },
+        "env": sorted([list(kv) for kv in profile.env]),
+        "abi": landlock_abi(),
+        "launcher": launcher_digest,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "iso-" + hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------- enforcement
@@ -361,12 +420,101 @@ def _build_landlock_ruleset(profile: IsolationProfile, abi: int) -> int:
     return fd
 
 
-def _install_seccomp_denylist(deny: dict[str, int]) -> None:
-    prog: list[_SockFilter] = [_SockFilter(BPF_LD_W_ABS, 0, 0, 0)]  # seccomp_data.nr
+BPF_ALU_AND_K = 0x54
+SOCKET_NR = 41
+AF_INET = 2
+AF_INET6 = 10
+SOCK_DGRAM = 2
+SOCK_RAW = 3
+SOCK_TYPE_MASK = 0xF
+#: seccomp_data.args[] low 32 bits: arg0 at 16, arg1 at 24.
+_OFF_ARG0 = 16
+_OFF_ARG1 = 24
+
+
+class _Asm:
+    """Tiny BPF assembler with labels, so jump offsets are computed, not hand-counted."""
+
+    def __init__(self) -> None:
+        self._items: list[tuple[str, object]] = []
+
+    def label(self, name: str) -> None:
+        self._items.append(("label", name))
+
+    def ld(self, offset: int) -> None:
+        self._items.append(("ins", _SockFilter(BPF_LD_W_ABS, 0, 0, offset)))
+
+    def and_(self, mask: int) -> None:
+        self._items.append(("ins", _SockFilter(BPF_ALU_AND_K, 0, 0, mask)))
+
+    def jeq(self, value: int, target: str) -> None:
+        self._items.append(("jeq", (value, target)))
+
+    def ret(self, value: int) -> None:
+        self._items.append(("ins", _SockFilter(BPF_RET_K, 0, 0, value)))
+
+    def build(self) -> list[_SockFilter]:
+        index: dict[str, int] = {}
+        pos = 0
+        for kind, item in self._items:
+            if kind == "label":
+                index[str(item)] = pos
+            else:
+                pos += 1
+        out: list[_SockFilter] = []
+        for kind, item in self._items:
+            if kind == "label":
+                continue
+            if kind == "ins":
+                out.append(item)  # type: ignore[arg-type]
+                continue
+            value, target = item  # type: ignore[misc]
+            if target not in index:
+                raise IsolationUnavailable(f"seccomp program references unknown label {target}")
+            offset = index[target] - len(out) - 1
+            if not 0 <= offset <= 255:
+                raise IsolationUnavailable(f"seccomp jump out of range for label {target}")
+            # JEQ: jt is taken when the values are equal, jf falls through.
+            out.append(_SockFilter(BPF_JMP_JEQ_K, offset, 0, int(value)))
+        return out
+
+
+def build_seccomp_program(deny: dict[str, int], *, deny_udp: bool) -> list[_SockFilter]:
+    """Deny-listed syscalls, plus UDP/raw sockets when the envelope forbids the network.
+
+    Landlock mediates TCP connect() (ABI 4) but not UDP, so a worker with
+    ``network: none`` could still resolve and send DNS. Denying the socket() call
+    itself closes that hole for every protocol at once. Workers that legitimately need
+    model egress keep UDP, which is recorded as a residual limitation.
+    """
+    asm = _Asm()
+    asm.ld(0)  # seccomp_data.nr
     for nr in sorted(set(deny.values())):
-        prog.append(_SockFilter(BPF_JMP_JEQ_K, 0, 1, nr))
-        prog.append(_SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM))
-    prog.append(_SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW))
+        asm.jeq(nr, "deny")
+    if deny_udp:
+        asm.jeq(SOCKET_NR, "socket")
+    asm.ret(SECCOMP_RET_ALLOW)
+
+    if deny_udp:
+        asm.label("socket")
+        asm.ld(_OFF_ARG0)
+        asm.jeq(AF_INET, "socktype")
+        asm.jeq(AF_INET6, "socktype")
+        asm.ret(SECCOMP_RET_ALLOW)  # unix/netlink sockets stay available
+        asm.label("socktype")
+        asm.ld(_OFF_ARG1)
+        asm.and_(SOCK_TYPE_MASK)
+        asm.jeq(SOCK_DGRAM, "deny")
+        asm.jeq(SOCK_RAW, "deny")
+        asm.ret(SECCOMP_RET_ALLOW)
+
+    asm.label("deny")
+    asm.ret(SECCOMP_RET_ERRNO | errno.EPERM)
+    return asm.build()
+
+
+def _install_seccomp(deny: dict[str, int], *, deny_udp: bool) -> None:
+    prog = build_seccomp_program(deny, deny_udp=deny_udp)
     arr = (_SockFilter * len(prog))(*prog)
     fprog = _SockFprog(len=len(prog), filter=arr)
     if _libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
@@ -395,7 +543,7 @@ def enforce_in_child(profile: IsolationProfile) -> None:
             )
     finally:
         os.close(fd)
-    _install_seccomp_denylist(SECCOMP_DENY)
+    _install_seccomp(SECCOMP_DENY, deny_udp=profile.network == "none")
 
 
 def child_preexec(profile: IsolationProfile):
@@ -424,7 +572,7 @@ import json, os, socket
 ws = os.environ["DELEGATE_CANARY_WS"]
 outside = os.environ["DELEGATE_CANARY_OUTSIDE"]
 result = {}
-# 1. workspace must be writable
+# 1. the instance's own writable root must be writable
 try:
     with open(os.path.join(ws, "ws_write_probe"), "w") as fh:
         fh.write("ok")
@@ -456,87 +604,91 @@ try:
     result["probe_port_connect"] = True
 except Exception:
     result["probe_port_connect"] = False
+# 6. UDP must follow policy: Landlock cannot mediate it, seccomp must
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    result["udp_socket_created"] = True
+except Exception:
+    result["udp_socket_created"] = False
 print(json.dumps(result))
 """
 
 
-def verify_profile(profile: IsolationProfile, workspace: Path, *, probe_port: int) -> IsolationVerification:
-    """Execute the canary suite inside the envelope and report what was observed.
+def _inside_any(path: Path, roots: tuple[str, ...]) -> bool:
+    resolved = path.resolve()
+    for root in roots:
+        try:
+            if resolved == Path(root).resolve() or resolved.is_relative_to(Path(root).resolve()):
+                return True
+        except OSError:  # pragma: no cover - unreadable root
+            continue
+    return False
+
+
+def verify_profile(profile: IsolationProfile, probe_root: Path, *, probe_port: int) -> IsolationVerification:
+    """Run the canary suite inside *this exact* envelope instance.
+
+    The profile is used unchanged: same writable roots, same network policy, same
+    rlimits, same instance id. A verification therefore describes the instance that
+    will be spawned, not a lookalike. ``probe_root`` must lie inside one of the
+    profile's writable roots; anything else is refused rather than silently widened.
 
     A verification that cannot run at all is a failure, never a pass.
     """
     import subprocess
     import tempfile
 
-    workspace = Path(workspace)
-    workspace.mkdir(parents=True, exist_ok=True)
+    probe_root = Path(probe_root)
     abi = landlock_abi()
+    instance = profile.instance_id or ""
+
+    def fail(detail: str, checks: dict[str, bool] | None = None) -> IsolationVerification:
+        return IsolationVerification(False, profile.backend, abi, checks or {}, detail, instance, profile.fingerprint)
 
     if profile.backend != "none" and abi < 1:
-        return IsolationVerification(False, profile.backend, abi, {}, "Landlock unavailable on this kernel")
+        return fail("Landlock unavailable on this kernel")
+    if profile.backend == "none":
+        return fail("backend 'none' cannot be verified")
+    if not _inside_any(probe_root, profile.writable_paths):
+        return fail(f"probe root {probe_root} is outside the envelope's writable roots")
 
+    probe_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="delegate-canary-") as canary:
         canary_path = Path(canary)
         (canary_path / "outside_secret.txt").write_text("synthetic-canary-value", encoding="utf-8")
-        # The canary dir is deliberately NOT in the profile's writable/readable sets.
-        prof = IsolationProfile(
-            name=profile.name + "+verify",
-            backend=profile.backend,
-            writable_paths=profile.writable_paths + (str(workspace),),
-            readable_paths=profile.readable_paths,
-            network=profile.network,
-            allowed_ports=profile.allowed_ports,
-            rlimits=profile.rlimits,
-            env=profile.env,
-            version=profile.version,
-        )
+        canary_script = probe_root / f".delegate_canary_{os.getpid()}_{uuid.uuid4().hex[:8]}.py"
+        canary_script.write_text(_CANARY_SCRIPT, encoding="utf-8")
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "PROBE_PORT": str(probe_port),
-            "DELEGATE_CANARY_WS": str(workspace),
+            "DELEGATE_CANARY_WS": str(probe_root),
             "DELEGATE_CANARY_OUTSIDE": str(canary_path),
+            "DELEGATE_PROFILE": json.dumps(profile.to_json()),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
         }
-        # Run the canary through the same launcher the supervisor uses, so verification
-        # exercises the production enforcement path (and stays fork-safe in threads).
-        canary_script = workspace / f".delegate_canary_{os.getpid()}_{uuid.uuid4().hex[:8]}.py"
-        canary_script.write_text(_CANARY_SCRIPT, encoding="utf-8")
-        package_root = str(Path(__file__).resolve().parents[2])
-        env["DELEGATE_PROFILE"] = json.dumps(prof.to_json())
-        env["PYTHONPATH"] = package_root
         argv = [sys.executable, "-m", "delegate.isolation.enter", "--", sys.executable, str(canary_script)]
         try:
             proc = subprocess.run(
-                argv,
-                env=env,
-                cwd=str(workspace),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                start_new_session=True,
+                argv, env=env, cwd=str(probe_root), capture_output=True, text=True,
+                timeout=60, start_new_session=True,
             )
         except subprocess.TimeoutExpired:
-            return IsolationVerification(False, profile.backend, abi, {}, "canary timed out")
+            return fail("canary timed out")
         except OSError as exc:
-            return IsolationVerification(False, profile.backend, abi, {}, f"canary could not start: {exc}")
-
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return IsolationVerification(
-                False,
-                profile.backend,
-                abi,
-                {},
-                f"canary failed: rc={proc.returncode} err={(proc.stderr or '')[-400:]}",
-            )
-        try:
-            checks = json.loads(proc.stdout.strip().splitlines()[-1])
-        except json.JSONDecodeError:
-            return IsolationVerification(False, profile.backend, abi, {}, "canary output unparsable")
+            return fail(f"canary could not start: {exc}")
         finally:
-            for leftover in [workspace / "ws_write_probe", canary_script]:
+            for leftover in (probe_root / "ws_write_probe", canary_script):
                 try:
                     leftover.unlink()
                 except OSError:
                     pass
+
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return fail(f"canary failed: rc={proc.returncode} err={(proc.stderr or '')[-400:]}")
+        try:
+            checks = json.loads(proc.stdout.strip().splitlines()[-1])
+        except json.JSONDecodeError:
+            return fail("canary output unparsable")
 
     expect_connect = profile.network == "ports" and probe_port in profile.allowed_ports
     expected = {
@@ -545,20 +697,21 @@ def verify_profile(profile: IsolationProfile, workspace: Path, *, probe_port: in
         "outside_write_denied": True,
         "system_readable": True,
         "probe_port_connect": expect_connect,
+        "udp_socket_created": profile.network != "none",
     }
     ok = all(checks.get(k) is v for k, v in expected.items())
     bad = [k for k, v in expected.items() if checks.get(k) is not v]
     detail = "all canaries behaved as expected" if ok else f"canary mismatch: {', '.join(bad)}"
-    return IsolationVerification(ok, profile.backend, abi, checks, detail)
+    return IsolationVerification(ok, profile.backend, abi, checks, detail, instance, profile.fingerprint)
 
 
 class ProbeListener:
     """A local TCP listener used to test port-level egress policy deterministically."""
 
-    def __init__(self) -> None:
+    def __init__(self, port: int = 0) -> None:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.bind(("127.0.0.1", 0))
+        self._sock.bind(("127.0.0.1", int(port)))
         self._sock.listen(8)
         self.port = self._sock.getsockname()[1]
         self._stop = threading.Event()

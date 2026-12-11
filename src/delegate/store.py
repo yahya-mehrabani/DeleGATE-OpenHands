@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+  patch_sha256 TEXT NOT NULL, operator TEXT NOT NULL, issued_at REAL NOT NULL,
+  expires_at REAL NOT NULL, nonce TEXT NOT NULL, signature TEXT NOT NULL,
+  identity_verified INTEGER NOT NULL, payload TEXT NOT NULL, consumed_at REAL);
+CREATE INDEX IF NOT EXISTS approvals_worker ON approvals(worker_id);
+CREATE TABLE IF NOT EXISTS idempotency (
+  key TEXT PRIMARY KEY, task_id TEXT NOT NULL, created_at REAL NOT NULL);
 """
 
 
@@ -232,6 +240,81 @@ class Store:
         return {"cost_usd": float(row["c"]), "tokens_in": int(row["ti"]), "tokens_out": int(row["to_"])}
 
     # -- audit -----------------------------------------------------------
+    # ---------------------------------------------------------- idempotency
+    def claim_idempotency(self, key: str, task_id: str) -> str | None:
+        """Claim a key for ``task_id``.
+
+        Returns ``None`` when this caller won the claim, otherwise the task id that
+        already owns the key. Winning is decided by the insert, not by a re-read, so
+        two processes racing on the same key cannot both be told they won.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO idempotency(key, task_id, created_at) VALUES (?,?,?)",
+                (key, task_id, time.time()),
+            )
+            self._conn.commit()
+            if cur.rowcount == 1:
+                return None
+            row = self._one("SELECT task_id FROM idempotency WHERE key=?", (key,))
+            return row["task_id"] if row else task_id
+
+    def claim_stage(self, stage_id: str, task_id: str, payload: dict[str, Any]) -> bool:
+        """Move a stage to ``running`` unless another dispatcher already holds it.
+
+        A stage that is already running belongs to a live dispatch; claiming it again
+        would run the same work twice. Finished stages remain re-runnable.
+        """
+        blob = json.dumps(payload, sort_keys=True, default=str)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO stages(id, task_id, status, payload) VALUES (?,?,'pending',?)",
+                (stage_id, task_id, blob),
+            )
+            cur = self._conn.execute(
+                "UPDATE stages SET status='running', payload=? WHERE id=? AND status!='running'",
+                (blob, stage_id),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    # ------------------------------------------------------------- approvals
+    def put_approval(self, receipt: dict[str, Any]) -> None:
+        self._exec(
+            "INSERT INTO approvals(id, task_id, worker_id, patch_sha256, operator, issued_at,"
+            " expires_at, nonce, signature, identity_verified, payload, consumed_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                receipt["approval_id"], receipt["task_id"], receipt["worker_id"],
+                receipt["patch_sha256"], receipt["operator"], receipt["issued_at"],
+                receipt["expires_at"], receipt["nonce"], receipt["signature"],
+                1 if receipt["identity_verified"] else 0, json.dumps(receipt, sort_keys=True),
+            ),
+        )
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if row is None:
+            return None
+        return {**dict(row), "payload": json.loads(row["payload"]), "consumed": row["consumed_at"] is not None}
+
+    def consume_approval(self, approval_id: str, *, actor: str) -> bool:
+        """Mark a receipt used. Returns False if it was already consumed (replay)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE approvals SET consumed_at=? WHERE id=? AND consumed_at IS NULL",
+                (time.time(), approval_id),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                return False
+            self.audit(actor, "approval.consumed", approval_id, {})
+            return True
+
+    def approvals_for_worker(self, worker_id: str) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM approvals WHERE worker_id=? ORDER BY issued_at", (worker_id,))
+        return [{**dict(r), "payload": json.loads(r["payload"]), "consumed": r["consumed_at"] is not None} for r in rows]
+
     def audit(self, actor: str, action: str, target: str, detail: dict[str, Any]) -> None:
         self._exec(
             "INSERT INTO audit(ts, actor, action, target, detail) VALUES (?,?,?,?,?)",

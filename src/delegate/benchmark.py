@@ -15,14 +15,17 @@ the task suite, model, effort, prompt, runtime and fingerprint it was produced u
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import random
 import statistics
 import time
 from pathlib import Path
 from typing import Any
 
 from .evidence import compute_fingerprint
+from .strictjson import loads_strict_file
 from .tasks import TaskSpec
 
 SUITE_VERSION = 1
@@ -45,6 +48,38 @@ def _percentile(values: list[float], q: float) -> float:
     ordered = sorted(values)
     idx = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
     return ordered[idx]
+
+
+def build_blind_packet(workers: list[dict[str, Any]], *, seed: str, redact=None) -> dict[str, Any]:
+    """Anonymize and deterministically shuffle candidate outputs for blind review.
+
+    The presentation a judge sees contains labels and artifacts only; the mapping from
+    label back to worker stays out of it. Shuffling is seeded so a review can be
+    reproduced exactly, and sorted first so the order does not depend on input order.
+    """
+    scrub = redact or (lambda text: text)
+    ordered = sorted(workers, key=lambda w: w["worker_id"])
+    digest = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16], 16)
+    random.Random(digest).shuffle(ordered)
+
+    presentation: list[dict[str, Any]] = []
+    mapping: dict[str, str] = {}
+    for idx, worker in enumerate(ordered):
+        label = f"Candidate_{chr(ord('A') + idx)}"
+        mapping[label] = worker["worker_id"]
+        presentation.append(
+            {
+                "label": label,
+                "outcome": worker.get("outcome"),
+                "completion": worker.get("completion", []),
+                "checks": [
+                    {"name": c.get("name"), "passed": c.get("passed")}
+                    for c in worker.get("checks", [])
+                ],
+                "diff": scrub(str(worker.get("patch_diff", ""))),
+            }
+        )
+    return {"seed": seed, "presentation": presentation, "mapping": mapping}
 
 
 def run_benchmark_suite(orch, suite: dict[str, Any], *, trials: int = 1) -> dict[str, Any]:
@@ -110,7 +145,7 @@ def load_reports(directory: Path) -> list[dict[str, Any]]:
     out = []
     for path in sorted(directory.glob("*.json")):
         try:
-            out.append(json.loads(path.read_text(encoding="utf-8")))
+            out.append(loads_strict_file(path))
         except (OSError, json.JSONDecodeError):
             continue
     return out

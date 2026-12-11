@@ -10,7 +10,7 @@ from delegate.evidence import EvidenceStatus
 from delegate.isolation.base import IsolationVerification
 from delegate.policy import BudgetState, PolicyEngine, PolicyRequest
 
-OK_ISO = IsolationVerification(True, "landlock", 4, {}, "ok")
+OK_ISO = IsolationVerification(True, "landlock", 4, {}, "ok", "iso-test", "iso-fp")
 
 
 def engine(**policy) -> PolicyEngine:
@@ -51,14 +51,14 @@ def test_missing_isolation_is_refused():
 
 
 def test_failed_canary_is_refused():
-    failed = IsolationVerification(False, "landlock", 4, {}, "outside write succeeded")
+    failed = IsolationVerification(False, "landlock", 4, {}, "outside write succeeded", "iso-test", "iso-fp")
     decision = engine().evaluate(req(isolation=failed))
     assert not decision.allow and decision.rule == "isolation.failed"
     assert "outside write succeeded" in decision.reasons[0]
 
 
 def test_backend_none_cannot_satisfy_require_isolation():
-    decision = engine().evaluate(req(isolation=IsolationVerification(True, "none", 0, {}, "noop")))
+    decision = engine().evaluate(req(isolation=IsolationVerification(True, "none", 0, {}, "noop", "i", "f")))
     assert decision.rule == "isolation.backend_none"
 
 

@@ -78,6 +78,7 @@ class PolicyConfig:
     allow_shared_network: bool = False
     allow_unattended: bool = False
     require_fresh_evidence: bool = True
+    require_verified_approval: bool = False
     evidence_ttl_hours: int = 168
     max_concurrency: int = 4
     max_attempts: int = 2
@@ -93,6 +94,7 @@ class PolicyConfig:
                 "allow_shared_network",
                 "allow_unattended",
                 "require_fresh_evidence",
+                "require_verified_approval",
                 "evidence_ttl_hours",
                 "max_concurrency",
                 "max_attempts",
@@ -110,6 +112,7 @@ class PolicyConfig:
             allow_shared_network=_expect(d, "allow_shared_network", bool, False),
             allow_unattended=_expect(d, "allow_unattended", bool, False),
             require_fresh_evidence=_expect(d, "require_fresh_evidence", bool, True),
+            require_verified_approval=_expect(d, "require_verified_approval", bool, False),
             evidence_ttl_hours=_expect(d, "evidence_ttl_hours", int, 168),
             max_concurrency=_expect(d, "max_concurrency", int, 4),
             max_attempts=_expect(d, "max_attempts", int, 2),
@@ -344,6 +347,7 @@ class Config:
                 "allow_shared_network": self.policy.allow_shared_network,
                 "allow_unattended": self.policy.allow_unattended,
                 "require_fresh_evidence": self.policy.require_fresh_evidence,
+                "require_verified_approval": self.policy.require_verified_approval,
                 "evidence_ttl_hours": self.policy.evidence_ttl_hours,
                 "max_concurrency": self.policy.max_concurrency,
                 "max_attempts": self.policy.max_attempts,

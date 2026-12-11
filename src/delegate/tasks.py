@@ -59,12 +59,15 @@ class StageSpec:
     replicas: int = 1
     permission_mode: str = ""
     mode: str = "compare"
+    #: When set, the agent that produced any dependency stage may not run this one.
+    #: Review stages use this so a worker is never the sole judge of its own work.
+    require_independent_author: bool = False
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], index: int) -> "StageSpec":
         unknown = set(d) - {
             "id", "prompt", "agent_ids", "depends_on", "timeout_s", "validation", "replicas",
-            "permission_mode", "mode",
+            "permission_mode", "mode", "require_independent_author",
         }
         if unknown:
             raise ConfigError(f"stage {index}: unknown key(s) {sorted(unknown)}")
@@ -97,6 +100,7 @@ class StageSpec:
             replicas=replicas,
             permission_mode=perm,
             mode=mode,
+            require_independent_author=bool(d.get("require_independent_author", False)),
         )
 
     def worker_agents(self) -> list[str]:
@@ -116,12 +120,15 @@ class TaskSpec:
     approve_shared_network: bool = False
     unattended: bool = False
     max_attempts: int = 2
+    #: Client-supplied key. A second submission with the same key is refused rather
+    #: than dispatched again, so a retried CLI invocation cannot run work twice.
+    idempotency_key: str = ""
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TaskSpec":
         unknown = set(d) - {
             "id", "title", "objective", "stages", "repo", "fixture_files", "approved_effects",
-            "approve_shared_network", "unattended", "max_attempts",
+            "approve_shared_network", "unattended", "max_attempts", "idempotency_key",
         }
         if unknown:
             raise ConfigError(f"task: unknown key(s) {sorted(unknown)}")
@@ -140,6 +147,7 @@ class TaskSpec:
             approve_shared_network=bool(d.get("approve_shared_network", False)),
             unattended=bool(d.get("unattended", False)),
             max_attempts=int(d.get("max_attempts", 2)),
+            idempotency_key=str(d.get("idempotency_key", "")),
         )
         spec.validate_graph()
         return spec
@@ -196,6 +204,7 @@ class TaskSpec:
             "approve_shared_network": self.approve_shared_network,
             "unattended": self.unattended,
             "max_attempts": self.max_attempts,
+            "idempotency_key": self.idempotency_key,
             "stages": [
                 {
                     "id": s.id,

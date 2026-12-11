@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from ..config import AgentConfig
+from ..errors import AdapterError
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,44 @@ class AgentAdapter(Protocol):
     def build(self, agent: AgentConfig, request: AgentRequest) -> AgentPlan: ...
 
     def parse(self, lines: list[tuple[str, str]]) -> ParsedStream: ...
+
+
+def resolve_executable(name: str) -> str:
+    """Resolve an agent executable against the operator's PATH, once, up front.
+
+    Workers run with an allowlisted PATH that deliberately excludes user bin
+    directories, so a bare ``opencode`` would fail to exec (127) even though it is
+    installed. Resolving here keeps the allowlist strict and the failure explicit.
+    """
+    import os
+    import shutil
+
+    candidate = Path(name)
+    if candidate.is_absolute() or os.sep in name:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        raise AdapterError(f"agent executable {name!r} is not an executable file")
+    found = shutil.which(name)
+    if not found:
+        raise AdapterError(f"agent executable {name!r} is not on PATH")
+    return str(Path(found).resolve())
+
+
+def agent_read_paths(agent: AgentConfig, base: tuple[str, ...]) -> tuple[str, ...]:
+    """Read-only roots for an agent, including the directory holding its executable.
+
+    A worker's envelope grants read/execute only on the system roots and the Python
+    toolchain, so an agent installed under a user prefix could not even be exec'd.
+    The binary's own directory is the minimum additional grant; a missing executable
+    is left for diagnostics to report rather than raising here.
+    """
+    if agent.adapter == "mock":
+        return base
+    try:
+        exe = Path(resolve_executable(agent.executable))
+    except AdapterError:
+        return base
+    return tuple(dict.fromkeys((*base, str(exe.parent))))
 
 
 class BaseAdapter:

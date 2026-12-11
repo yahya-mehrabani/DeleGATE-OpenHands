@@ -19,6 +19,7 @@ ALL_MOCK_SCENARIOS = {
     "mock-escape": "escape",
     "mock-secret": "secret",
     "mock-orphan": "orphan",
+    "mock-crash": "crash-after-fix",
 }
 
 

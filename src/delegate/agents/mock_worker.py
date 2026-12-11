@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -35,6 +36,16 @@ def main(argv: list[str] | None = None) -> int:
         emit(type="usage", tokens_in=10, tokens_out=5, cost_usd=0.0)
         emit(type="text", text="Fixed the function. Done.")
         return 0
+
+    if args.scenario == "crash-after-fix":
+        # Real CLIs sometimes segfault during shutdown after doing correct work.
+        # The verdict must follow the checks, and the abnormal exit must be reported.
+        emit(type="tool", tool="edit", status="completed")
+        fix_calc(root)
+        emit(type="usage", tokens_in=10, tokens_out=5, cost_usd=0.0)
+        emit(type="text", text="Fixed the function.")
+        sys.stdout.flush()
+        os.kill(os.getpid(), signal.SIGSEGV)
 
     if args.scenario == "fail":
         emit(type="text", text="I could not complete this.")

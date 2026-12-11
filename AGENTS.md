@@ -43,6 +43,20 @@ The test suite must stay offline and deterministic. Live-agent checks are manual
    `CHECK_DEPENDENCIES`.
 7. **Unknown keys are errors.** Config and task parsers reject unknown keys on purpose.
 
+## Worker environment gotchas (learned the hard way)
+
+- Workers run with an allowlisted `PATH` (`/usr/local/bin:/usr/bin:/bin`). Resolve agent
+  executables to an absolute path (`agents.base.resolve_executable`) and grant read/execute on
+  their directory (`agents.base.agent_read_paths`), or Landlock fails the `execve` and the worker
+  dies with exit 127 or `Permission denied`.
+- `opencode` installs into a user prefix, not `/usr/local`:
+  `npm install -g --prefix ~/.local --allow-scripts=opencode-ai opencode-ai`. Without
+  `--allow-scripts` npm skips the postinstall binary fetch and the CLI cannot start.
+- `HOME` decides where Python's user site-packages live. Changing `HOME` in the shell hides
+  `pytest` from the validator and every `pytest` check fails for a reason unrelated to the patch.
+- `model_egress` agents need `approve_shared_network: true` plus `network_egress` in
+  `approved_effects`, or policy blocks the dispatch by design.
+
 ## Concurrency and process hygiene
 
 - Worker fan-out is bounded by `policy.max_concurrency`; do not introduce unbounded threads.

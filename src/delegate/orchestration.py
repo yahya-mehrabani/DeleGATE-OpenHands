@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents.base import AgentRequest, ParsedStream
+from .agents.base import agent_read_paths
 from .agents.registry import get_adapter
 from .config import AgentConfig, Config
-from .errors import DelegateError, PolicyDenied
+from .errors import StoreError, DelegateError, DuplicateDispatch, PolicyDenied
 from .events import Correlation, EventLog
 from .evidence import EvidenceRegistry, EvidenceStatus, compute_fingerprint
 from .ids import new_id
@@ -100,6 +101,8 @@ class WorkerResult:
     evidence: dict[str, Any] = field(default_factory=dict)
     usage: dict[str, float] = field(default_factory=dict)
     duration_s: float = 0.0
+    completion: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +122,8 @@ class WorkerResult:
             "evidence": self.evidence,
             "usage": self.usage,
             "duration_s": self.duration_s,
+            "completion": self.completion,
+            "warnings": self.warnings,
             "process": (
                 {
                     "exit_code": self.process.exit_code,
@@ -254,10 +259,8 @@ class Orchestrator:
         self.provisioner = WorkspaceProvisioner(config.workspaces_path)
         self.auto_diagnose = auto_diagnose
         self.keep_workspaces = keep_workspaces
-        self._iso_cache: dict[str, IsolationVerification] = {}
         #: Verification runs in a per-agent scratch dir; two workers of the same agent that
         #: both miss the cache must not race on the same canary files.
-        self._verify_locks: dict[str, threading.Lock] = {}
         self._dims_cache: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -387,22 +390,50 @@ class Orchestrator:
         return tuple(sorted(ports))
 
     # ------------------------------------------------------------- isolation
+    def build_execution_profile(
+        self, agent: AgentConfig, workspace: Any, *, local_port: int | None = None
+    ) -> IsolationProfile:
+        """Construct the one envelope instance this attempt will run in.
+
+        The instance id is minted here and travels into both the verification and the
+        spawn, so policy can prove the canaries ran in the envelope that executes.
+        """
+        ports = self._allowed_ports(agent)
+        if local_port and agent.network != "none":
+            ports = tuple(sorted({*ports, local_port}))
+        base = profile_for(
+            name=f"{agent.id}:{agent.network}",
+            backend=self.config.isolation.backend,
+            workspace=workspace.path,
+            state_dirs=(workspace.state_dir,),
+            read_only_paths=agent_read_paths(agent, EXEC_PROBE_READ_PATHS),
+            network="ports" if agent.network != "none" else "none",
+            allowed_ports=ports,
+            rlimits=Rlimits(
+                cpu_seconds=self.config.isolation.cpu_seconds,
+                memory_mb=self.config.isolation.memory_mb,
+                file_size_mb=self.config.isolation.max_file_size_mb,
+                processes=self.config.isolation.max_processes,
+            ),
+        )
+        return type(base)(
+            name=base.name,
+            backend=base.backend,
+            writable_paths=base.writable_paths + DEVICE_PATHS,
+            readable_paths=base.readable_paths,
+            network=base.network,
+            allowed_ports=base.allowed_ports,
+            rlimits=base.rlimits,
+            version=base.version,
+            instance_id=new_id("iso"),
+        )
+
     def verify_isolation(self, agent: AgentConfig, *, local_port: int | None = None) -> IsolationVerification:
-        key = f"{agent.id}:{agent.network}:{local_port or 0}"
-        with self._lock:
-            if key in self._iso_cache:
-                return self._iso_cache[key]
-            lock = self._verify_locks.setdefault(agent.id, threading.Lock())
+        """Diagnostic capability probe for one agent configuration.
 
-        with lock:
-            with self._lock:
-                if key in self._iso_cache:
-                    return self._iso_cache[key]
-            return self._verify_isolation_locked(agent, key, local_port=local_port)
-
-    def _verify_isolation_locked(
-        self, agent: AgentConfig, key: str, *, local_port: int | None = None
-    ) -> IsolationVerification:
+        Used by ``delegate diag`` and ``doctor``. Dispatch never consumes this result:
+        each attempt verifies its own envelope instance (see ``_run_worker``).
+        """
         if not backend_available(self.config.isolation.backend):
             return IsolationVerification(
                 False, self.config.isolation.backend, 0, {}, "isolation backend unavailable on this host"
@@ -414,12 +445,12 @@ class Orchestrator:
         if local_port:
             ports = tuple(sorted({*ports, local_port}))
         with ProbeListener() as listener:
-            profile = profile_for(
+            base = profile_for(
                 name=f"verify-{agent.id}",
                 backend=self.config.isolation.backend,
                 workspace=verify_ws,
                 state_dirs=(verify_ws / "state",),
-                read_only_paths=EXEC_PROBE_READ_PATHS,
+                read_only_paths=agent_read_paths(agent, EXEC_PROBE_READ_PATHS),
                 network="ports" if agent.network != "none" else "none",
                 allowed_ports=ports,
                 rlimits=Rlimits(
@@ -429,23 +460,21 @@ class Orchestrator:
                     processes=self.config.isolation.max_processes,
                 ),
             )
-            profile = type(profile)(
-                name=profile.name,
-                backend=profile.backend,
-                writable_paths=profile.writable_paths + DEVICE_PATHS,
-                readable_paths=profile.readable_paths,
-                network=profile.network,
-                allowed_ports=profile.allowed_ports,
-                rlimits=profile.rlimits,
-                version=profile.version,
+            profile = type(base)(
+                name=base.name,
+                backend=base.backend,
+                writable_paths=base.writable_paths + DEVICE_PATHS,
+                readable_paths=base.readable_paths,
+                network=base.network,
+                allowed_ports=base.allowed_ports,
+                rlimits=base.rlimits,
+                version=base.version,
+                instance_id=new_id("iso"),
             )
             try:
-                verification = verify_profile(profile, verify_ws, probe_port=listener.port)
+                return verify_profile(profile, verify_ws, probe_port=listener.port)
             finally:
                 shutil.rmtree(verify_ws, ignore_errors=True)
-        with self._lock:
-            self._iso_cache[key] = verification
-        return verification
 
     def record_isolation_evidence(self, agent: AgentConfig, verification: IsolationVerification) -> None:
         dims = self.agent_dimensions(agent)
@@ -469,10 +498,24 @@ class Orchestrator:
         cancel_event: threading.Event | None = None,
         on_worker_done: Callable[[WorkerResult], None] | None = None,
         selector: Callable[[StageSpec, list[AgentConfig]], str] | None = None,
+        retry: bool = False,
     ) -> TaskRun:
         cancel_event = cancel_event or threading.Event()
+        if spec.idempotency_key:
+            owner = self.store.claim_idempotency(spec.idempotency_key, spec.id)
+            # The key means "this work was submitted once". An existing owner — even
+            # this task id — is a resubmission, so it is refused rather than re-run.
+            if owner is not None:
+                raise DuplicateDispatch(f"idempotency key {spec.idempotency_key!r}", owner)
         run = TaskRun(task_id=spec.id, spec=spec, started_at=time.time())
-        self.store.put_task(spec.id, "running", spec.to_dict())
+        if retry:
+            # A retry reuses the task row and appends attempts; the earlier attempts
+            # stay in the audit trail and are never overwritten.
+            if self.store.get_task(spec.id) is None:
+                raise StoreError(f"cannot retry unknown task {spec.id}")
+            self.store.update_task(spec.id, "running", spec.to_dict())
+        else:
+            self.store.put_task(spec.id, "running", spec.to_dict())
         corr = Correlation(task_id=spec.id)
         self.log.emit("task.started", corr, title=spec.title, stages=[s.id for s in spec.stages])
 
@@ -499,14 +542,25 @@ class Orchestrator:
                 self.store.put_stage(stage_id, spec.id, "blocked", {"reason": "no eligible agent"})
                 continue
 
-            self.store.put_stage(stage_id, spec.id, "running", {"agents": [a.id for a in agents]})
+            if not self.store.claim_stage(stage_id, spec.id, {"agents": [a.id for a in agents]}):
+                run.stage_status[stage_id] = "blocked"
+                self.log.emit("stage.already_running", corr)
+                continue
             self.log.emit("stage.started", corr, agents=[a.id for a in agents])
+
+            authors = {
+                dep: w.agent_id
+                for dep in stage.depends_on
+                for w in run.workers
+                if w.stage_id == dep and w.outcome in (Outcome.SUCCEEDED, Outcome.PARTIAL)
+            }
+            independence = authors if stage.require_independent_author else {}
 
             results: list[WorkerResult] = []
             max_parallel = max(1, min(len(agents), self.config.policy.max_concurrency))
             with ThreadPoolExecutor(max_workers=max_parallel, thread_name_prefix="worker") as pool:
                 futures = {
-                    pool.submit(self._run_worker, spec, stage, agent, cancel_event): agent
+                    pool.submit(self._run_worker, spec, stage, agent, cancel_event, independence): agent
                     for agent in agents
                 }
                 for fut in as_completed(futures):
@@ -604,6 +658,7 @@ class Orchestrator:
         stage: StageSpec,
         agent: AgentConfig,
         cancel_event: threading.Event,
+        independence_from: dict[str, str] | None = None,
     ) -> WorkerResult:
         attempt_id = new_id("att")
         worker_id = new_id("wrk")
@@ -638,24 +693,16 @@ class Orchestrator:
             outcome=Outcome.BLOCKED,
         )
 
-        # --- pre-dispatch: isolation, evidence, policy -------------------
+        # --- pre-dispatch: isolate this attempt, then authorize ----------
+        # The envelope is built and verified here, before any process exists, and the
+        # very same object is handed to the supervisor. Policy receives its instance id
+        # and fingerprint, so a verification of some other envelope cannot authorize
+        # this spawn.
         local_port = self._pick_port(agent)
-        verification = self.verify_isolation(agent, local_port=local_port)
-        result.isolation = verification.describe()
-        if self.auto_diagnose and not verification.ok:
-            pass  # nothing to auto-fix; policy will refuse
-
+        workspace = None
+        profile = None
+        verification: IsolationVerification | None = None
         required = MOCK_REQUIRED_EVIDENCE if agent.adapter == "mock" else REQUIRED_EVIDENCE
-        evidence = self.evidence.evaluate(agent.id, dims, required)
-        result.evidence = evidence.describe()
-
-        if self.auto_diagnose and not evidence.ok:
-            from .diagnostics import run_diagnostics
-
-            run_diagnostics(self, agent)
-            evidence = self.evidence.evaluate(agent.id, dims, required)
-            result.evidence = evidence.describe()
-
         permission_mode = stage.permission_mode or agent.permission_mode
         budget = BudgetState(
             workers_started=len(self.store.unfinished_attempts()) + 1,
@@ -669,30 +716,63 @@ class Orchestrator:
             network=agent.network,
             unattended=spec.unattended,
             isolation=verification,
-            evidence=evidence,
+            isolation_instance_id="",
+            isolation_fingerprint="",
+            evidence=None,
             approved_effects=spec.approved_effects,
             requested_effects=spec.approved_effects,
             task_approves_shared_network=spec.approve_shared_network,
             budget=budget,
             agent_enabled=agent.enabled,
+            independence_from=dict(independence_from or {}),
         )
-        decision = self.policy.evaluate(req)
-        result.policy = decision.describe()
-        if not decision.allow:
-            result.reasons = [f"policy {decision.rule}: {r}" for r in decision.reasons]
-            result.duration_s = round(time.time() - started, 3)
-            self._persist_worker(spec, stage, agent, result, patch=None, parsed=None, process=None)
-            self.log.emit("worker.denied", corr, rule=decision.rule, reasons=decision.reasons)
-            return result
-
         # --- execute ------------------------------------------------------
-        workspace = None
         try:
             workspace = self.provisioner.provision(
                 worker_id=worker_id,
                 source_repo=Path(spec.repo) if spec.repo else None,
                 fixture_files=spec.fixture_files or None,
             )
+            profile = self.build_execution_profile(agent, workspace, local_port=local_port)
+            # The canary must connect to something that is listening on a port the
+            # envelope permits. Binding the listener on the worker's reserved port
+            # keeps the probe honest: it exercises the same rule the worker will use.
+            with ProbeListener(port=local_port or 0) as listener:
+                verification = verify_profile(
+                    profile, workspace.state_dir / "canary", probe_port=listener.port
+                )
+            result.isolation = verification.describe()
+            self.log.emit(
+                "worker.isolation_verified",
+                corr,
+                ok=verification.ok,
+                instance_id=verification.instance_id,
+                fingerprint=verification.fingerprint,
+                checks=verification.checks,
+            )
+
+            evidence = self.evidence.evaluate(agent.id, dims, required)
+            result.evidence = evidence.describe()
+            if self.auto_diagnose and not evidence.ok:
+                from .diagnostics import run_diagnostics
+
+                run_diagnostics(self, agent)
+                evidence = self.evidence.evaluate(agent.id, dims, required)
+                result.evidence = evidence.describe()
+
+            req.isolation = verification
+            req.isolation_instance_id = profile.instance_id
+            req.isolation_fingerprint = profile.fingerprint
+            req.evidence = evidence
+            decision = self.policy.evaluate(req)
+            result.policy = decision.describe()
+            if not decision.allow:
+                result.reasons = [f"policy {decision.rule}: {r}" for r in decision.reasons]
+                result.duration_s = round(time.time() - started, 3)
+                self._persist_worker(spec, stage, agent, result, patch=None, parsed=None, process=None)
+                self.log.emit("worker.denied", corr, rule=decision.rule, reasons=decision.reasons)
+                return result
+
             request = AgentRequest(
                 task_id=spec.id,
                 attempt_id=attempt_id,
@@ -709,31 +789,6 @@ class Orchestrator:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
 
-            profile = profile_for(
-                name=f"{agent.id}:{agent.network}",
-                backend=self.config.isolation.backend,
-                workspace=workspace.path,
-                state_dirs=(workspace.state_dir,),
-                read_only_paths=EXEC_PROBE_READ_PATHS,
-                network="ports" if agent.network != "none" else "none",
-                allowed_ports=tuple(sorted({*self._allowed_ports(agent), local_port})) if agent.network != "none" else (),
-                rlimits=Rlimits(
-                    cpu_seconds=self.config.isolation.cpu_seconds,
-                    memory_mb=self.config.isolation.memory_mb,
-                    file_size_mb=self.config.isolation.max_file_size_mb,
-                    processes=self.config.isolation.max_processes,
-                ),
-            )
-            profile = type(profile)(
-                name=profile.name,
-                backend=profile.backend,
-                writable_paths=profile.writable_paths + DEVICE_PATHS,
-                readable_paths=profile.readable_paths,
-                network=profile.network,
-                allowed_ports=profile.allowed_ports,
-                rlimits=profile.rlimits,
-                version=profile.version,
-            )
             env = dict(plan.env)
             env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
             self.log.emit(
@@ -770,6 +825,14 @@ class Orchestrator:
             )
             result.outcome = adjudication.outcome
             result.reasons = adjudication.reasons
+            result.completion = list(adjudication.completion)
+            if supervised.result.signal and str(result.outcome) == "succeeded":
+                # A worker that dies by signal did not exit cleanly. The verdict still
+                # rests on the checks, but the operator must see the abnormal exit.
+                result.warnings.append(
+                    f"worker terminated by signal {supervised.result.signal} after producing "
+                    "verified artifacts; the exit status is not evidence of success"
+                )
             result.checks = checks
             result.process = supervised.result
             result.parsed = parsed
